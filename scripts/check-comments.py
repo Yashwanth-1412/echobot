@@ -109,7 +109,7 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    files = sorted((root / "backend" / "crates").glob("*/src/**/*.rs"))
+    files = sorted((root / "crates").glob("*/src/**/*.rs"))
     found = False
 
     for path in files:
@@ -120,7 +120,7 @@ def main() -> int:
 
     if found:
         print(
-            "\nError: non-doc comments are disallowed in backend/crates/*/src/. "
+            "\nError: non-doc comments are disallowed in crates/*/src/. "
             "Express intent through types, naming, or a lint rule instead of inline comments."
         )
         return 1
