@@ -1,0 +1,8 @@
+# Rust build artifacts
+/backend/target/
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+*~

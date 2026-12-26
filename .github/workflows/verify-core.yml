@@ -1,0 +1,52 @@
+name: Verify Core
+
+on:
+  pull_request:
+    paths:
+      - "backend/crates/core/**"
+      - "backend/Cargo.toml"
+      - "backend/Cargo.lock"
+      - ".github/workflows/verify-core.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/crates/core/**"
+      - "backend/Cargo.toml"
+      - "backend/Cargo.lock"
+      - ".github/workflows/verify-core.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-core:
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: "0.69.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "backend"
+
+      - name: Cache Kani
+        uses: actions/cache@v4
+        with:
+          path: ~/.kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}
+
+      - name: Run Kani on core
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: ${{ env.KANI_VERSION }}
+          command: cargo-kani
+          working-directory: backend
+          args: -p core

@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "route command execution through the sandbox wrapper instead of spawning directly" },
+    { path = "std::env::set_var", reason = "avoid mutating global process environment state; pass configuration explicitly instead" },
+    { path = "std::env::remove_var", reason = "avoid mutating global process environment state; pass configuration explicitly instead" },
+]
+
+disallowed-types = []
