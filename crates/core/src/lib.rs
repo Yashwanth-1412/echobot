@@ -1,3 +1,6 @@
+pub mod protocol;
+pub mod seq;
+
 #[cfg(kani)]
 mod proofs;
 
