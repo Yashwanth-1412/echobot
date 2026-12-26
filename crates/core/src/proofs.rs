@@ -1,4 +1,7 @@
-use crate::seq::{AppendOutcome, Cursor, Seq, SeqEntry, SeqError, SeqLog, filter_replay_slice};
+use crate::seq::{
+    AppendOutcome, Cursor, EventIdIndex, FixedHashSeenIndex, HashSeenIndex, Seq, SeqEntry,
+    SeqError, SeqLog, filter_replay_slice,
+};
 
 use super::saturating_add;
 
@@ -32,11 +35,35 @@ fn seq_next_strictly_monotonic_and_overflow_fails_closed() {
 }
 
 #[kani::proof]
+#[kani::unwind(9)]
+fn hash_seen_index_dynamic_rehash_preserves_all_keys() {
+    let k0: u8 = kani::any();
+    let k1: u8 = kani::any();
+    let k2: u8 = kani::any();
+    let probe: u8 = kani::any();
+    kani::assume(k0 != k1 && k0 != k2 && k1 != k2);
+
+    let mut index: HashSeenIndex<u8> = HashSeenIndex::new();
+    assert_eq!(index.lookup(&k0), None);
+    assert_eq!(index.insert(k0, Seq::new(1)), Ok(()));
+    assert_eq!(index.insert(k1, Seq::new(2)), Ok(()));
+    assert_eq!(index.insert(k2, Seq::new(3)), Ok(()));
+    assert_eq!(index.len(), 3);
+    assert_eq!(index.lookup(&k0), Some(Seq::new(1)));
+    assert_eq!(index.lookup(&k1), Some(Seq::new(2)));
+    assert_eq!(index.lookup(&k2), Some(Seq::new(3)));
+    if probe != k0 && probe != k1 && probe != k2 {
+        assert_eq!(index.lookup(&probe), None);
+    }
+}
+
+#[kani::proof]
 #[kani::unwind(5)]
 fn seq_log_append_monotonic_overflow_fail_closed_and_idempotent_dedupe() {
     let start_seq: u64 = kani::any();
     let ids: [u8; 3] = kani::any();
-    let mut log: SeqLog<u8, ()> = SeqLog::from_snapshot_with_capacity(Seq::new(start_seq), 3);
+    let mut log: SeqLog<u8, (), FixedHashSeenIndex<u8, 8>> =
+        SeqLog::from_snapshot_with_index(Seq::new(start_seq), 3, FixedHashSeenIndex::new());
 
     let mut i = 0;
     while i < ids.len() {
@@ -89,8 +116,8 @@ fn seq_log_dedupe_survives_snapshot_compaction() {
     let snapshot_advance: u8 = kani::any();
     kani::assume(snapshot_advance <= 2);
 
-    let mut log: SeqLog<u8, ()> =
-        SeqLog::from_snapshot_with_capacity(Seq::new(initial_snapshot), 3);
+    let mut log: SeqLog<u8, (), FixedHashSeenIndex<u8, 8>> =
+        SeqLog::from_snapshot_with_index(Seq::new(initial_snapshot), 3, FixedHashSeenIndex::new());
     let first_outcome = log.append(id0, ());
     assert!(matches!(first_outcome, Ok(AppendOutcome::Appended { .. })));
     let first_seq = match first_outcome {
@@ -136,8 +163,8 @@ fn seq_log_snapshot_and_cursor_replay_is_sound() {
     kani::assume(snapshot_advance <= 3);
     let client_cursor_raw: u64 = kani::any();
 
-    let mut log: SeqLog<u8, ()> =
-        SeqLog::from_snapshot_with_capacity(Seq::new(initial_snapshot), 3);
+    let mut log: SeqLog<u8, (), FixedHashSeenIndex<u8, 8>> =
+        SeqLog::from_snapshot_with_index(Seq::new(initial_snapshot), 3, FixedHashSeenIndex::new());
 
     let mut i = 0;
     while i < ids.len() {

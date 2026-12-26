@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 
 /// Strictly monotonic per-thread event sequence number.
 ///
@@ -239,25 +241,239 @@ impl AppendOutcome {
     }
 }
 
-/// Per-thread monotonic sequence log with idempotent `EventId` deduplication
-/// and `Snapshot + Cursor` contiguous replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeqLog<K, T> {
-    last_seq: Seq,
-    snapshot_seq: Seq,
-    head: usize,
-    entries: Vec<SeqEntry<K, T>>,
-    seen: Vec<(K, Seq)>,
-    max_entries: Option<usize>,
+struct Djb2XorHasher(u64);
+
+impl Djb2XorHasher {
+    const OFFSET_BASIS: u64 = 5381;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
 }
 
-impl<K, T> Default for SeqLog<K, T> {
+impl Hasher for Djb2XorHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_shl(5).wrapping_add(self.0) ^ u64::from(byte);
+        }
+    }
+}
+
+fn deterministic_hash<K: Hash>(key: &K) -> u64 {
+    let mut hasher = Djb2XorHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn bucket_len_for(min_entries: usize) -> usize {
+    if min_entries == 0 {
+        return 0;
+    }
+    let doubled = min_entries.saturating_mul(2).max(4);
+    doubled.checked_next_power_of_two().unwrap_or(doubled)
+}
+
+fn encode_bucket_index(idx: usize) -> Option<NonZeroUsize> {
+    idx.checked_add(1).and_then(NonZeroUsize::new)
+}
+
+fn decode_bucket_index(slot: NonZeroUsize) -> usize {
+    slot.get() - 1
+}
+
+fn probe_slice<K: Eq + Hash>(
+    entries: &[(K, Seq)],
+    buckets: &[Option<NonZeroUsize>],
+    event_id: &K,
+    hash: u64,
+) -> Option<Seq> {
+    let len = buckets.len();
+    if len == 0 {
+        return None;
+    }
+    let mask = len - 1;
+    let mut slot = (hash as usize) & mask;
+    for _ in 0..len {
+        let encoded = buckets.get(slot).copied().flatten()?;
+        let idx = decode_bucket_index(encoded);
+        if let Some((seen_id, seq)) = entries.get(idx)
+            && seen_id == event_id
+        {
+            return Some(*seq);
+        }
+        slot = (slot + 1) & mask;
+    }
+    None
+}
+
+/// Deterministic event-ID deduplication index backing a `SeqLog`.
+pub trait EventIdIndex<K> {
+    /// Returns the number of tracked deduplication keys.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if no deduplication keys have been recorded.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up the assigned `Seq` for `event_id`.
+    fn lookup(&self, event_id: &K) -> Option<Seq>;
+
+    /// Inserts `(event_id, seq)` into the index.
+    fn insert(&mut self, event_id: K, seq: Seq) -> Result<(), SeqError>;
+}
+
+/// Dynamically growing deterministic open-addressing index for `EventId` deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashSeenIndex<K> {
+    entries: Vec<(K, Seq)>,
+    buckets: Vec<Option<NonZeroUsize>>,
+}
+
+impl<K> Default for HashSeenIndex<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, T> SeqLog<K, T> {
+impl<K> HashSeenIndex<K> {
+    /// Creates an empty index with no initial allocation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: Vec::new(),
+        }
+    }
+
+    /// Creates an empty index pre-allocated for `capacity` distinct event IDs.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let bucket_len = bucket_len_for(capacity);
+        Self {
+            entries: Vec::with_capacity(capacity),
+            buckets: vec![None; bucket_len],
+        }
+    }
+}
+
+impl<K: Eq + Hash> HashSeenIndex<K> {
+    fn rehash(&mut self, new_len: usize) {
+        let mut next_buckets = vec![None; new_len];
+        for (idx, (key, _)) in self.entries.iter().enumerate() {
+            let hash = deterministic_hash(key);
+            insert_bucket_slot(&mut next_buckets, hash, idx);
+        }
+        self.buckets = next_buckets;
+    }
+}
+
+impl<K: Eq + Hash> EventIdIndex<K> for HashSeenIndex<K> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn lookup(&self, event_id: &K) -> Option<Seq> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let hash = deterministic_hash(event_id);
+        probe_slice(&self.entries, &self.buckets, event_id, hash)
+    }
+
+    fn insert(&mut self, event_id: K, seq: Seq) -> Result<(), SeqError> {
+        let idx = self.entries.len();
+        let needs_grow = idx >= (self.buckets.len() >> 1);
+        let hash = deterministic_hash(&event_id);
+        self.entries.push((event_id, seq));
+        if needs_grow {
+            let new_len = if self.buckets.is_empty() {
+                4
+            } else {
+                self.buckets.len().saturating_mul(2)
+            };
+            self.rehash(new_len);
+        } else {
+            insert_bucket_slot(&mut self.buckets, hash, idx);
+        }
+        Ok(())
+    }
+}
+
+/// Fixed-capacity deterministic open-addressing index using the same hash and
+/// linear-probing logic as `HashSeenIndex` without dynamic rehashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedHashSeenIndex<K, const BUCKETS: usize> {
+    entries: Vec<(K, Seq)>,
+    buckets: [Option<NonZeroUsize>; BUCKETS],
+}
+
+impl<K, const BUCKETS: usize> FixedHashSeenIndex<K, BUCKETS> {
+    /// Creates an empty fixed-bucket index pre-allocated for `BUCKETS / 2` entries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(BUCKETS / 2),
+            buckets: [None; BUCKETS],
+        }
+    }
+}
+
+impl<K, const BUCKETS: usize> Default for FixedHashSeenIndex<K, BUCKETS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash, const BUCKETS: usize> EventIdIndex<K> for FixedHashSeenIndex<K, BUCKETS> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn lookup(&self, event_id: &K) -> Option<Seq> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let hash = deterministic_hash(event_id);
+        probe_slice(&self.entries, &self.buckets, event_id, hash)
+    }
+
+    fn insert(&mut self, event_id: K, seq: Seq) -> Result<(), SeqError> {
+        let capacity = BUCKETS / 2;
+        if self.entries.len() >= capacity {
+            return Err(SeqError::CapacityExceeded { capacity });
+        }
+        let idx = self.entries.len();
+        let hash = deterministic_hash(&event_id);
+        self.entries.push((event_id, seq));
+        insert_bucket_slot(&mut self.buckets, hash, idx);
+        Ok(())
+    }
+}
+
+/// Per-thread monotonic sequence log with idempotent `EventId` deduplication
+/// and `Snapshot + Cursor` contiguous replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqLog<K, T, S = HashSeenIndex<K>> {
+    last_seq: Seq,
+    snapshot_seq: Seq,
+    head: usize,
+    entries: Vec<SeqEntry<K, T>>,
+    seen: S,
+    max_entries: Option<usize>,
+}
+
+impl<K, T> Default for SeqLog<K, T, HashSeenIndex<K>> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, T> SeqLog<K, T, HashSeenIndex<K>> {
     /// Creates an empty sequence log starting at `Seq::ZERO`.
     #[must_use]
     pub const fn new() -> Self {
@@ -266,7 +482,7 @@ impl<K, T> SeqLog<K, T> {
             snapshot_seq: Seq::ZERO,
             head: 0,
             entries: Vec::new(),
-            seen: Vec::new(),
+            seen: HashSeenIndex::new(),
             max_entries: None,
         }
     }
@@ -279,7 +495,7 @@ impl<K, T> SeqLog<K, T> {
             snapshot_seq,
             head: 0,
             entries: Vec::new(),
-            seen: Vec::new(),
+            seen: HashSeenIndex::new(),
             max_entries: None,
         }
     }
@@ -292,7 +508,22 @@ impl<K, T> SeqLog<K, T> {
             snapshot_seq,
             head: 0,
             entries: Vec::with_capacity(capacity),
-            seen: Vec::with_capacity(capacity),
+            seen: HashSeenIndex::with_capacity(capacity),
+            max_entries: None,
+        }
+    }
+}
+
+impl<K, T, S> SeqLog<K, T, S> {
+    /// Creates a sequence log initialized at `snapshot_seq` with a custom `EventIdIndex`.
+    #[must_use]
+    pub fn from_snapshot_with_index(snapshot_seq: Seq, capacity: usize, seen: S) -> Self {
+        Self {
+            last_seq: snapshot_seq,
+            snapshot_seq,
+            head: 0,
+            entries: Vec::with_capacity(capacity),
+            seen,
             max_entries: None,
         }
     }
@@ -325,12 +556,6 @@ impl<K, T> SeqLog<K, T> {
     #[must_use]
     pub fn retained_len(&self) -> usize {
         self.entries.len().saturating_sub(self.head)
-    }
-
-    /// Returns the total number of tracked deduplication keys.
-    #[must_use]
-    pub fn seen_len(&self) -> usize {
-        self.seen.len()
     }
 
     /// Reclaims storage from entries already superseded by `advance_snapshot`.
@@ -408,22 +633,13 @@ impl<K, T> SeqLog<K, T> {
     }
 }
 
-impl<K: PartialEq, T> SeqLog<K, T> {
-    /// Looks up the assigned `Seq` for a previously seen `event_id`.
-    #[must_use]
-    pub fn lookup_event_id(&self, event_id: &K) -> Option<Seq> {
-        self.seen
-            .iter()
-            .find(|(seen_id, _)| seen_id == event_id)
-            .map(|(_, seq)| *seq)
-    }
-
+impl<K: Eq + Hash, T> SeqLog<K, T, HashSeenIndex<K>> {
     /// Restores a sequence log at `snapshot_seq` with previously persisted dedupe keys.
     pub fn from_snapshot_with_seen(
         snapshot_seq: Seq,
         seen: Vec<(K, Seq)>,
     ) -> Result<Self, SeqError> {
-        let mut validated: Vec<(K, Seq)> = Vec::with_capacity(seen.len());
+        let mut index = HashSeenIndex::with_capacity(seen.len());
         for (key, seq) in seen {
             if seq.is_zero() {
                 return Err(SeqError::NonMonotonicSeq {
@@ -438,30 +654,44 @@ impl<K: PartialEq, T> SeqLog<K, T> {
                     last_seq: snapshot_seq,
                 });
             }
-            if let Some((_, existing_seq)) = validated.iter().find(|(k, _)| k == &key) {
+            if let Some(existing_seq) = index.lookup(&key) {
                 return Err(SeqError::DuplicateEventId {
-                    existing_seq: *existing_seq,
+                    existing_seq,
                     duplicate_seq: seq,
                 });
             }
-            validated.push((key, seq));
+            index.insert(key, seq)?;
         }
         Ok(Self {
             last_seq: snapshot_seq,
             snapshot_seq,
             head: 0,
             entries: Vec::new(),
-            seen: validated,
+            seen: index,
             max_entries: None,
         })
     }
 }
 
-impl<K: PartialEq + Clone, T> SeqLog<K, T> {
+impl<K, T, S: EventIdIndex<K>> SeqLog<K, T, S> {
+    /// Returns the total number of tracked deduplication keys.
+    #[must_use]
+    pub fn seen_len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Looks up the assigned `Seq` for a previously seen `event_id`.
+    #[must_use]
+    pub fn lookup_event_id(&self, event_id: &K) -> Option<Seq> {
+        self.seen.lookup(event_id)
+    }
+}
+
+impl<K: Clone, T, S: EventIdIndex<K>> SeqLog<K, T, S> {
     /// Appends an event idempotently, returning either its newly assigned `Seq`
     /// or the existing `Seq` if `event_id` was already accepted.
     pub fn append(&mut self, event_id: K, payload: T) -> Result<AppendOutcome, SeqError> {
-        if let Some(existing_seq) = self.lookup_event_id(&event_id) {
+        if let Some(existing_seq) = self.seen.lookup(&event_id) {
             return Ok(AppendOutcome::Duplicate { existing_seq });
         }
         let seq = self.last_seq.next()?;
@@ -470,7 +700,7 @@ impl<K: PartialEq + Clone, T> SeqLog<K, T> {
         {
             return Err(SeqError::CapacityExceeded { capacity });
         }
-        self.seen.push((event_id.clone(), seq));
+        self.seen.insert(event_id.clone(), seq)?;
         self.entries.push(SeqEntry {
             seq,
             event_id,
@@ -481,9 +711,30 @@ impl<K: PartialEq + Clone, T> SeqLog<K, T> {
     }
 }
 
+fn insert_bucket_slot(buckets: &mut [Option<NonZeroUsize>], hash: u64, value_idx: usize) {
+    let len = buckets.len();
+    if len == 0 {
+        return;
+    }
+    let Some(encoded) = encode_bucket_index(value_idx) else {
+        return;
+    };
+    let mask = len - 1;
+    let mut slot = (hash as usize) & mask;
+    for _ in 0..len {
+        if let Some(cell) = buckets.get_mut(slot)
+            && cell.is_none()
+        {
+            *cell = Some(encoded);
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
 /// Validates and filters a slice of persisted entries for replay after
 /// `max(snapshot_seq, client_cursor)`.
-pub fn filter_replay_slice<K: PartialEq, T>(
+pub fn filter_replay_slice<K: Eq + Hash, T>(
     entries: &[SeqEntry<K, T>],
     snapshot_seq: Seq,
     client_cursor: Cursor,
@@ -492,6 +743,8 @@ pub fn filter_replay_slice<K: PartialEq, T>(
     let mut prev_seq: Option<Seq> = None;
     let mut last_emitted: Option<Seq> = None;
     let mut result = Vec::with_capacity(entries.len());
+    let bucket_len = bucket_len_for(entries.len());
+    let mut seen_buckets: Vec<Option<NonZeroUsize>> = vec![None; bucket_len];
 
     for (idx, entry) in entries.iter().enumerate() {
         if entry.seq.is_zero() {
@@ -508,14 +761,29 @@ pub fn filter_replay_slice<K: PartialEq, T>(
                 actual: entry.seq,
             });
         }
-        if let Some(prior) = entries[..idx]
-            .iter()
-            .find(|other| other.event_id == entry.event_id)
-        {
-            return Err(SeqError::DuplicateEventId {
-                existing_seq: prior.seq,
-                duplicate_seq: entry.seq,
-            });
+        let mask = bucket_len - 1;
+        let mut slot = (deterministic_hash(&entry.event_id) as usize) & mask;
+        for _ in 0..bucket_len {
+            match seen_buckets.get(slot).copied().flatten() {
+                Some(encoded) => {
+                    let prior_idx = decode_bucket_index(encoded);
+                    if let Some(prior) = entries.get(prior_idx)
+                        && prior.event_id == entry.event_id
+                    {
+                        return Err(SeqError::DuplicateEventId {
+                            existing_seq: prior.seq,
+                            duplicate_seq: entry.seq,
+                        });
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                None => {
+                    if let Some(cell) = seen_buckets.get_mut(slot) {
+                        *cell = encode_bucket_index(idx);
+                    }
+                    break;
+                }
+            }
         }
         prev_seq = Some(entry.seq);
 
@@ -697,5 +965,32 @@ mod tests {
                 duplicate_seq: Seq::new(2),
             })
         );
+    }
+
+    #[test]
+    fn large_log_append_and_replay_scale_linearly() {
+        let count = 20_000u64;
+        let mut log: SeqLog<String, u64> = SeqLog::new();
+        let mut entries = Vec::with_capacity(20_000);
+        for i in 1..=count {
+            let id = format!("event-{i:012}");
+            assert_eq!(
+                log.append(id.clone(), i),
+                Ok(AppendOutcome::Appended { seq: Seq::new(i) })
+            );
+            entries.push(SeqEntry {
+                seq: Seq::new(i),
+                event_id: id,
+                payload: i,
+            });
+        }
+        assert_eq!(
+            log.append("event-000000012345".to_owned(), 0),
+            Ok(AppendOutcome::Duplicate {
+                existing_seq: Seq::new(12_345),
+            })
+        );
+        let filtered = filter_replay_slice(&entries, Seq::new(10_000), Cursor::ZERO);
+        assert_eq!(filtered.map(|v| v.len()), Ok(10_000));
     }
 }

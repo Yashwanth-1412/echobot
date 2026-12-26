@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
@@ -113,14 +114,12 @@ impl ArgsDigest {
         Self(digest)
     }
 
-    /// Parses a JSON string, canonicalizes object key order recursively,
+    /// Parses a JSON string strictly (rejecting duplicate object keys and preserving
+    /// exact arbitrary-precision numbers), canonicalizes object key order recursively,
     /// and hashes the canonical representation with SHA-256.
     pub fn from_canonical_json_str(raw_json: &str) -> Result<Self, CoreError> {
-        let value: serde_json::Value =
-            serde_json::from_str(raw_json).map_err(|err| CoreError::InvalidInput {
-                reason: err.to_string(),
-            })?;
-        let mut canonical = Vec::new();
+        let value = parse_strict_canonical_json(raw_json)?;
+        let mut canonical = Vec::with_capacity(raw_json.len());
         write_canonical_json(&value, &mut canonical)?;
         Ok(Self::from_bytes(&canonical))
     }
@@ -377,11 +376,12 @@ impl Usage {
                 self.reasoning_tokens = self
                     .reasoning_tokens
                     .saturating_add(incoming.reasoning_tokens);
-                if incoming.total_tokens > 0 {
-                    self.total_tokens = self.total_tokens.saturating_add(incoming.total_tokens);
+                let delta_total = if incoming.total_tokens > 0 {
+                    incoming.total_tokens
                 } else {
-                    self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
-                }
+                    incoming.input_tokens.saturating_add(incoming.output_tokens)
+                };
+                self.total_tokens = self.total_tokens.saturating_add(delta_total);
             }
             UsageUpdateMode::Cumulative => {
                 self.input_tokens = self.input_tokens.max(incoming.input_tokens);
@@ -942,6 +942,13 @@ impl Session {
                 if self.status != SessionStatus::Idle {
                     return Err(invalid_session_transition(self.status, "turn_started"));
                 }
+                if self.turns.iter().any(|existing| &existing.id == turn_id) {
+                    return Err(CoreError::InvalidTransition {
+                        entity: "turn".to_owned(),
+                        from: "existing".to_owned(),
+                        action: "turn_started".to_owned(),
+                    });
+                }
                 self.turns.push(Turn {
                     id: turn_id.clone(),
                     thread_id: self.thread_id.clone(),
@@ -970,6 +977,13 @@ impl Session {
                     return Err(invalid_session_transition(self.status, "turn_steered"));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
+                if turn.items.iter().any(|existing| &existing.id == item_id) {
+                    return Err(CoreError::InvalidTransition {
+                        entity: "item".to_owned(),
+                        from: "existing".to_owned(),
+                        action: "turn_steered".to_owned(),
+                    });
+                }
                 turn.items.push(Item {
                     id: item_id.clone(),
                     provider_item_id: None,
@@ -984,7 +998,10 @@ impl Session {
                 provider_item_id,
                 kind,
             } => {
-                if self.status != SessionStatus::Running {
+                if !matches!(
+                    self.status,
+                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                ) {
                     return Err(invalid_session_transition(self.status, "item_started"));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
@@ -1009,7 +1026,10 @@ impl Session {
                 block_index,
                 delta,
             } => {
-                if self.status != SessionStatus::Running {
+                if !matches!(
+                    self.status,
+                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                ) {
                     return Err(invalid_session_transition(self.status, "block_delta"));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
@@ -1035,7 +1055,10 @@ impl Session {
                 status,
                 blocks,
             } => {
-                if self.status != SessionStatus::Running {
+                if !matches!(
+                    self.status,
+                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                ) {
                     return Err(invalid_session_transition(self.status, "item_completed"));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
@@ -1081,6 +1104,24 @@ impl Session {
                     ));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
+                let duplicate_call = turn.items.iter().any(|item| {
+                    item.blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            Block::ApprovalPrompt {
+                                tool_call_id: existing_id,
+                                ..
+                            } if existing_id == tool_call_id
+                        )
+                    })
+                });
+                if duplicate_call {
+                    return Err(CoreError::InvalidTransition {
+                        entity: "approval".to_owned(),
+                        from: "existing".to_owned(),
+                        action: "approval_requested".to_owned(),
+                    });
+                }
                 let prompt_block = Block::ApprovalPrompt {
                     tool_call_id: tool_call_id.clone(),
                     tool_name: tool_name.clone(),
@@ -1089,6 +1130,13 @@ impl Session {
                     state: ApprovalPromptState::Pending,
                 };
                 if let Some(existing) = turn.items.iter_mut().find(|item| &item.id == item_id) {
+                    if existing.status.is_terminal() {
+                        return Err(CoreError::InvalidTransition {
+                            entity: "item".to_owned(),
+                            from: item_status_label(existing.status).to_owned(),
+                            action: "approval_requested".to_owned(),
+                        });
+                    }
                     existing.blocks.push(prompt_block);
                 } else {
                     turn.items.push(Item {
@@ -1129,6 +1177,7 @@ impl Session {
                             }
                         }
                         if resolved
+                            && item.kind == ItemKind::ApprovalPrompt
                             && !item.blocks.iter().any(|block| {
                                 matches!(
                                     block,
@@ -1202,10 +1251,21 @@ impl Session {
                 }
                 let turn = self.active_turn_mut(turn_id)?;
                 if *status == TurnTerminalStatus::Completed
-                    && turn
+                    && (turn
                         .items
                         .iter()
                         .any(|item| item.status == ItemStatus::InProgress)
+                        || turn.items.iter().any(|item| {
+                            item.blocks.iter().any(|block| {
+                                matches!(
+                                    block,
+                                    Block::ApprovalPrompt {
+                                        state: ApprovalPromptState::Pending,
+                                        ..
+                                    }
+                                )
+                            })
+                        }))
                 {
                     return Err(CoreError::InvalidTransition {
                         entity: "turn".to_owned(),
@@ -1213,16 +1273,25 @@ impl Session {
                         action: "turn_completed".to_owned(),
                     });
                 }
-                if *status == TurnTerminalStatus::Interrupted {
+                if matches!(
+                    status,
+                    TurnTerminalStatus::Interrupted | TurnTerminalStatus::Failed
+                ) {
+                    let item_terminal = if *status == TurnTerminalStatus::Interrupted {
+                        ItemStatus::Interrupted
+                    } else {
+                        ItemStatus::Failed
+                    };
                     for item in &mut turn.items {
                         if item.status == ItemStatus::InProgress {
-                            item.status = ItemStatus::Interrupted;
+                            item.status = item_terminal;
                         }
-                    }
-                } else if *status == TurnTerminalStatus::Failed {
-                    for item in &mut turn.items {
-                        if item.status == ItemStatus::InProgress {
-                            item.status = ItemStatus::Failed;
+                        for block in &mut item.blocks {
+                            if let Block::ApprovalPrompt { state, .. } = block
+                                && *state == ApprovalPromptState::Pending
+                            {
+                                *state = ApprovalPromptState::Cancelled;
+                            }
                         }
                     }
                 }
@@ -1357,17 +1426,269 @@ impl Command {
     }
 }
 
-fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), CoreError> {
+const MAX_CANONICAL_JSON_DEPTH: usize = 128;
+
+enum CanonicalJson {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<CanonicalJson>),
+    Object(BTreeMap<String, CanonicalJson>),
+}
+
+struct StrictJsonParser<'a> {
+    raw: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_literal(&mut self, literal: &[u8]) -> Result<(), CoreError> {
+        let end = self.pos.saturating_add(literal.len());
+        match self.bytes.get(self.pos..end) {
+            Some(slice) if slice == literal => {
+                self.pos = end;
+                Ok(())
+            }
+            _ => Err(CoreError::InvalidInput {
+                reason: format!("invalid JSON literal at byte {}", self.pos),
+            }),
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<CanonicalJson, CoreError> {
+        if depth >= MAX_CANONICAL_JSON_DEPTH {
+            return Err(CoreError::InvalidInput {
+                reason: "JSON nesting depth exceeded".to_owned(),
+            });
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                self.consume_literal(b"null")?;
+                Ok(CanonicalJson::Null)
+            }
+            Some(b't') => {
+                self.consume_literal(b"true")?;
+                Ok(CanonicalJson::Bool(true))
+            }
+            Some(b'f') => {
+                self.consume_literal(b"false")?;
+                Ok(CanonicalJson::Bool(false))
+            }
+            Some(b'"') => self.parse_string().map(CanonicalJson::String),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(CanonicalJson::Number),
+            _ => Err(CoreError::InvalidInput {
+                reason: format!("unexpected JSON token at byte {}", self.pos),
+            }),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, CoreError> {
+        let start = self.pos;
+        if self.peek() != Some(b'"') {
+            return Err(CoreError::InvalidInput {
+                reason: format!("expected JSON string at byte {}", self.pos),
+            });
+        }
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            if byte == b'\\' {
+                if self.peek().is_none() {
+                    return Err(CoreError::InvalidInput {
+                        reason: "unterminated JSON escape sequence".to_owned(),
+                    });
+                }
+                self.pos += 1;
+            } else if byte == b'"' {
+                let Some(token) = self.raw.get(start..self.pos) else {
+                    return Err(CoreError::InvalidInput {
+                        reason: "invalid UTF-8 boundary in JSON string".to_owned(),
+                    });
+                };
+                return serde_json::from_str::<String>(token).map_err(|err| {
+                    CoreError::InvalidInput {
+                        reason: err.to_string(),
+                    }
+                });
+            }
+        }
+        Err(CoreError::InvalidInput {
+            reason: "unterminated JSON string".to_owned(),
+        })
+    }
+
+    fn parse_number(&mut self) -> Result<String, CoreError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(CoreError::InvalidInput {
+                    reason: format!("invalid JSON number at byte {start}"),
+                });
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(CoreError::InvalidInput {
+                    reason: format!("missing fractional digits in JSON number at byte {start}"),
+                });
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(CoreError::InvalidInput {
+                    reason: format!("missing exponent digits in JSON number at byte {start}"),
+                });
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let Some(lexeme) = self.raw.get(start..self.pos) else {
+            return Err(CoreError::InvalidInput {
+                reason: "invalid JSON number slice".to_owned(),
+            });
+        };
+        Ok(lexeme.to_owned())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<CanonicalJson, CoreError> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(CanonicalJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(CanonicalJson::Array(items));
+                }
+                _ => {
+                    return Err(CoreError::InvalidInput {
+                        reason: format!("expected ',' or ']' in JSON array at byte {}", self.pos),
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<CanonicalJson, CoreError> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(CanonicalJson::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(CoreError::InvalidInput {
+                    reason: format!("expected ':' after object key at byte {}", self.pos),
+                });
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            if map.insert(key.clone(), value).is_some() {
+                return Err(CoreError::InvalidInput {
+                    reason: format!("duplicate JSON object key: {key}"),
+                });
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(CanonicalJson::Object(map));
+                }
+                _ => {
+                    return Err(CoreError::InvalidInput {
+                        reason: format!("expected ',' or '}}' in JSON object at byte {}", self.pos),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn parse_strict_canonical_json(raw: &str) -> Result<CanonicalJson, CoreError> {
+    let mut parser = StrictJsonParser::new(raw);
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(CoreError::InvalidInput {
+            reason: format!("trailing characters in JSON at byte {}", parser.pos),
+        });
+    }
+    Ok(value)
+}
+
+fn write_canonical_json(value: &CanonicalJson, out: &mut Vec<u8>) -> Result<(), CoreError> {
     match value {
-        serde_json::Value::Null
-        | serde_json::Value::Bool(_)
-        | serde_json::Value::Number(_)
-        | serde_json::Value::String(_) => {
-            serde_json::to_writer(&mut *out, value).map_err(|err| CoreError::InvalidInput {
+        CanonicalJson::Null => out.extend_from_slice(b"null"),
+        CanonicalJson::Bool(true) => out.extend_from_slice(b"true"),
+        CanonicalJson::Bool(false) => out.extend_from_slice(b"false"),
+        CanonicalJson::Number(lexeme) => out.extend_from_slice(lexeme.as_bytes()),
+        CanonicalJson::String(text) => {
+            serde_json::to_writer(&mut *out, text).map_err(|err| CoreError::InvalidInput {
                 reason: err.to_string(),
             })?;
         }
-        serde_json::Value::Array(items) => {
+        CanonicalJson::Array(items) => {
             out.push(b'[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
@@ -1377,11 +1698,9 @@ fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<
             }
             out.push(b']');
         }
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by_key(|(left, _)| *left);
+        CanonicalJson::Object(map) => {
             out.push(b'{');
-            for (idx, (key, val)) in entries.into_iter().enumerate() {
+            for (idx, (key, val)) in map.iter().enumerate() {
                 if idx > 0 {
                     out.push(b',');
                 }
@@ -2243,5 +2562,338 @@ mod tests {
             }),
             Err(CoreError::InvalidTransition { .. })
         ));
+    }
+
+    #[test]
+    fn approval_resolved_on_tool_item_keeps_tool_in_progress_until_item_completed() {
+        let mut session = sample_session(Capabilities::harness_default());
+        let turn_id = TurnId::new("turn-1");
+        let tool_item_id = ItemId::new("cmd-1");
+        let call_id = ToolCallId::new("call-1");
+
+        assert_eq!(
+            session.apply_event(&make_event(
+                1,
+                "e1",
+                EventPayload::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    model: session.model.clone(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                2,
+                "e2",
+                EventPayload::ItemStarted {
+                    turn_id: turn_id.clone(),
+                    item_id: tool_item_id.clone(),
+                    provider_item_id: None,
+                    kind: ItemKind::ToolCall,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                3,
+                "e3",
+                EventPayload::ApprovalRequested {
+                    turn_id: turn_id.clone(),
+                    item_id: tool_item_id.clone(),
+                    tool_call_id: call_id.clone(),
+                    tool_name: "exec".to_owned(),
+                    arguments_json: "{}".to_owned(),
+                    sandbox_owner: SandboxOwner::Harness,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                4,
+                "e4",
+                EventPayload::ApprovalResolved {
+                    turn_id: turn_id.clone(),
+                    item_id: tool_item_id.clone(),
+                    tool_call_id: call_id,
+                    decision: ApprovalDecisionKind::AcceptOnce,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(session.turns[0].items[0].status, ItemStatus::InProgress);
+        assert_eq!(
+            session.apply_event(&make_event(
+                5,
+                "e5",
+                EventPayload::ItemCompleted {
+                    turn_id,
+                    item_id: tool_item_id,
+                    provider_item_id: None,
+                    kind: ItemKind::ToolCall,
+                    status: ItemTerminalStatus::Completed,
+                    blocks: Vec::new(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(session.turns[0].items[0].status, ItemStatus::Completed);
+    }
+
+    #[test]
+    fn parallel_items_can_start_stream_and_complete_while_awaiting_approval() {
+        let mut session = sample_session(Capabilities::harness_default());
+        let turn_id = TurnId::new("turn-1");
+
+        assert_eq!(
+            session.apply_event(&make_event(
+                1,
+                "e1",
+                EventPayload::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    model: session.model.clone(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                2,
+                "e2",
+                EventPayload::ItemStarted {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("other"),
+                    provider_item_id: None,
+                    kind: ItemKind::ToolCall,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                3,
+                "e3",
+                EventPayload::ApprovalRequested {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("ap-1"),
+                    tool_call_id: ToolCallId::new("c1"),
+                    tool_name: "exec".to_owned(),
+                    arguments_json: "{}".to_owned(),
+                    sandbox_owner: SandboxOwner::Harness,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(session.status, SessionStatus::AwaitingApproval);
+
+        assert_eq!(
+            session.apply_event(&make_event(
+                4,
+                "e4",
+                EventPayload::BlockDelta {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("other"),
+                    block_index: 0,
+                    delta: BlockDelta::TextDelta {
+                        text: "progress".to_owned(),
+                    },
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                5,
+                "e5",
+                EventPayload::ItemCompleted {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("other"),
+                    provider_item_id: None,
+                    kind: ItemKind::ToolCall,
+                    status: ItemTerminalStatus::Completed,
+                    blocks: Vec::new(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                6,
+                "e6",
+                EventPayload::ItemStarted {
+                    turn_id,
+                    item_id: ItemId::new("cmd-2"),
+                    provider_item_id: None,
+                    kind: ItemKind::ToolCall,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(session.status, SessionStatus::AwaitingApproval);
+    }
+
+    #[test]
+    fn interrupted_or_failed_turn_cancels_pending_approval_prompts() {
+        let mut session = sample_session(Capabilities::harness_default());
+        let turn_id = TurnId::new("turn-1");
+
+        assert_eq!(
+            session.apply_event(&make_event(
+                1,
+                "e1",
+                EventPayload::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    model: session.model.clone(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                2,
+                "e2",
+                EventPayload::ApprovalRequested {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("ap"),
+                    tool_call_id: ToolCallId::new("c1"),
+                    tool_name: "exec".to_owned(),
+                    arguments_json: "{}".to_owned(),
+                    sandbox_owner: SandboxOwner::Harness,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                3,
+                "e3",
+                EventPayload::TurnCompleted {
+                    turn_id,
+                    status: TurnTerminalStatus::Interrupted,
+                    stop_reason: StopReason::local_interrupted(None),
+                    usage: Usage::default(),
+                    usage_mode: UsageUpdateMode::Cumulative,
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.turns[0].items[0].blocks,
+            vec![Block::ApprovalPrompt {
+                tool_call_id: ToolCallId::new("c1"),
+                tool_name: "exec".to_owned(),
+                arguments_json: "{}".to_owned(),
+                sandbox_owner: SandboxOwner::Harness,
+                state: ApprovalPromptState::Cancelled,
+            }]
+        );
+    }
+
+    #[test]
+    fn canonical_json_digest_distinguishes_large_integers_and_rejects_duplicate_keys() {
+        let big_a = ArgsDigest::from_canonical_json_str(r#"{"n":18446744073709551616}"#);
+        let big_b = ArgsDigest::from_canonical_json_str(r#"{"n":18446744073709551617}"#);
+        assert!(big_a.is_ok());
+        assert!(big_b.is_ok());
+        assert_ne!(big_a, big_b);
+
+        let dup = ArgsDigest::from_canonical_json_str(r#"{"path":"/etc/shadow","path":"ok"}"#);
+        assert!(matches!(dup, Err(CoreError::InvalidInput { .. })));
+
+        let escaped_dup = ArgsDigest::from_canonical_json_str(r#"{"\u0061":1,"a":2}"#);
+        assert!(matches!(escaped_dup, Err(CoreError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn duplicate_turn_id_and_steer_item_id_are_rejected() {
+        let mut session = sample_session(Capabilities::harness_default());
+        let turn_id = TurnId::new("turn-1");
+
+        assert_eq!(
+            session.apply_event(&make_event(
+                1,
+                "e1",
+                EventPayload::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    model: session.model.clone(),
+                },
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            session.apply_event(&make_event(
+                2,
+                "e2",
+                EventPayload::ItemStarted {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("x"),
+                    provider_item_id: None,
+                    kind: ItemKind::AssistantMessage,
+                },
+            )),
+            Ok(())
+        );
+        assert!(matches!(
+            session.apply_event(&make_event(
+                3,
+                "e3-dup-steer",
+                EventPayload::TurnSteered {
+                    turn_id: turn_id.clone(),
+                    item_id: ItemId::new("x"),
+                    text: "steer".to_owned(),
+                },
+            )),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+        assert_eq!(
+            session.apply_event(&make_event(
+                3,
+                "e3-done",
+                EventPayload::TurnCompleted {
+                    turn_id: turn_id.clone(),
+                    status: TurnTerminalStatus::Interrupted,
+                    stop_reason: StopReason::local_interrupted(None),
+                    usage: Usage::default(),
+                    usage_mode: UsageUpdateMode::Cumulative,
+                },
+            )),
+            Ok(())
+        );
+        assert!(matches!(
+            session.apply_event(&make_event(
+                4,
+                "e4-dup-turn",
+                EventPayload::TurnStarted {
+                    turn_id,
+                    model: session.model.clone(),
+                },
+            )),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn usage_delta_mode_never_moves_total_tokens_backwards() {
+        let mut usage = Usage::default();
+        usage.reconcile(
+            Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+                total_tokens: 100,
+                ..Usage::default()
+            },
+            UsageUpdateMode::Delta,
+        );
+        assert_eq!(usage.total_tokens, 100);
+        usage.reconcile(
+            Usage {
+                input_tokens: 1,
+                ..Usage::default()
+            },
+            UsageUpdateMode::Delta,
+        );
+        assert_eq!(usage.total_tokens, 101);
     }
 }
