@@ -1,0 +1,8 @@
+data: {"choices":[{"index":0,"delta":{"content":"…"},"finish_reason":""}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"Insufficient_System_Resource"}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

@@ -1,0 +1,9 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":null,"kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"turn-1:call-0","name":null,"sandbox_owner":"echobot","json_fragment":"{\"pa"}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"turn-1:call-0","name":"read","sandbox_owner":"echobot","json_fragment":"th\":\"a\"}"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_anon","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-1","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_anon","name":null,"sandbox_owner":"echobot","json_fragment":"{}"}}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":"call_late","kind":"tool_call","status":"completed","blocks":[{"type":"tool_use","tool_call_id":"turn-1:call-0","name":"read","arguments_json":"{\"path\":\"a\"}","arguments_complete":true,"sandbox_owner":"echobot"}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_anon","kind":"tool_call","status":"failed","blocks":[{"type":"tool_use","tool_call_id":"call_anon","name":"","arguments_json":"{}","arguments_complete":true,"sandbox_owner":"echobot"}]}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"tool call call_anon has no function name"}}
+{"event":"turn_completed","turn_id":"turn-1","status":"completed","stop_reason":{"kind":"tool_use","source":"provider","raw":"tool_calls"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"cumulative"}

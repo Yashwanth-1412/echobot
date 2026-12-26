@@ -1,0 +1,19 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:thinking","provider_item_id":null,"kind":"thinking"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:thinking","block_index":0,"delta":{"type":"thinking_delta","text":"Plan: "}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:thinking","block_index":0,"delta":{"type":"thinking_delta","text":"read both files."}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:message","provider_item_id":null,"kind":"assistant_message"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message","block_index":0,"delta":{"type":"text_delta","text":"Reading "}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":"call_1","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_1","name":"read","sandbox_owner":"echobot","json_fragment":""}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:thinking","block_index":0,"delta":{"type":"thinking_delta","text":" Second one too."}}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"ignored choice index 1; only choice 0 is reduced"}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message","block_index":0,"delta":{"type":"text_delta","text":"files…"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_2","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-1","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_2","name":"read","sandbox_owner":"echobot","json_fragment":"{\"path\":\"b\"}"}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_1","name":null,"sandbox_owner":"echobot","json_fragment":"{\"path\":\"a\"}"}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message","block_index":0,"delta":{"type":"text_delta","text":" done."}}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:thinking","provider_item_id":null,"kind":"thinking","status":"completed","blocks":[{"type":"thinking","text":"Plan: read both files. Second one too.","redacted":false}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:message","provider_item_id":null,"kind":"assistant_message","status":"completed","blocks":[{"type":"text","text":"Reading files… done."}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":"call_1","kind":"tool_call","status":"completed","blocks":[{"type":"tool_use","tool_call_id":"call_1","name":"read","arguments_json":"{\"path\":\"a\"}","arguments_complete":true,"sandbox_owner":"echobot"}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_2","kind":"tool_call","status":"completed","blocks":[{"type":"tool_use","tool_call_id":"call_2","name":"read","arguments_json":"{\"path\":\"b\"}","arguments_complete":true,"sandbox_owner":"echobot"}]}
+{"event":"turn_completed","turn_id":"turn-1","status":"completed","stop_reason":{"kind":"tool_use","source":"provider","raw":"tool_calls"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"cumulative"}

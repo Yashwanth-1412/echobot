@@ -1,0 +1,8 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""}}]}
+
+data: {"choices":[{"index":0,"delta":{"refusal":"I can't help with that."}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
