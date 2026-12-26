@@ -1,0 +1,5 @@
+data: {"choices":[{"index":0,"delta":{"content":"Partial answer"}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"write","arguments":"{\"path\":\"x\","}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"argu

@@ -1,0 +1,21 @@
+: OPENROUTER PROCESSING
+
+event: message
+id: gen-1-0
+retry: 3000
+data: {"id":"gen-1","object":"chat.completion.chunk","model":"openai/gpt-5.4-mini","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+: keep-alive
+
+
+data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data:
+
+data: {"id":"gen-1","choices":[{"index":0,
+data: "delta":{"content":", world 👋"},"finish_reason":null}]}
+
+data:{"id":"gen-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

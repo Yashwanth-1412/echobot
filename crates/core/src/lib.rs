@@ -1,4 +1,5 @@
 pub mod protocol;
+pub mod reducers;
 pub mod seq;
 
 #[cfg(kani)]

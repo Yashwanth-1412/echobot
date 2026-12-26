@@ -1,0 +1,16 @@
+data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"a.txt\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"call_2","type":"function","function":{"name":"read","arguments":""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\"path\":\"b"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":".txt\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\"path\":\"c.txt\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

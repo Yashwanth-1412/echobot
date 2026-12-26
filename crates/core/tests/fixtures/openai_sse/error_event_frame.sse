@@ -1,0 +1,5 @@
+data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+

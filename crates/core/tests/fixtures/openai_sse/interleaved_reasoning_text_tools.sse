@@ -1,0 +1,22 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Plan: "}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning":"read both files."}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"Reading ","reasoning":null}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":" Second one too.","reasoning":" Second one too.","content":""}}]}
+
+data: {"choices":[{"index":1,"delta":{"content":"another choice"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"files…","tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a\"}"}}]}}]}
+
+data: {"choices":[{"index":1,"delta":{"content":"still ignored"}},{"index":0,"delta":{"content":" done."}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

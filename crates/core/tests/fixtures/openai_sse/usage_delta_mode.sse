@@ -1,0 +1,8 @@
+data: {"choices":[{"index":0,"delta":{"content":"x"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}
+
+data: {"choices":[{"index":0,"delta":{"content":"y"}}],"usage":{"completion_tokens":1,"total_tokens":1}}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"total_tokens":1}}
+
+data: [DONE]
+

@@ -1,0 +1,2 @@
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"provider error (type=authentication_error): Invalid API key provided"}}
+{"event":"turn_completed","turn_id":"turn-1","status":"failed","stop_reason":{"kind":"error","source":"provider","raw":"authentication_error"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"cumulative"}

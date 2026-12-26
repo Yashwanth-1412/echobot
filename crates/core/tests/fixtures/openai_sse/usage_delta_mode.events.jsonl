@@ -1,0 +1,8 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:message","provider_item_id":null,"kind":"assistant_message"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message","block_index":0,"delta":{"type":"text_delta","text":"x"}}
+{"event":"usage_updated","turn_id":"turn-1","usage":{"input_tokens":10,"output_tokens":1,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":11},"mode":"delta"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message","block_index":0,"delta":{"type":"text_delta","text":"y"}}
+{"event":"usage_updated","turn_id":"turn-1","usage":{"input_tokens":0,"output_tokens":1,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":1},"mode":"delta"}
+{"event":"usage_updated","turn_id":"turn-1","usage":{"input_tokens":0,"output_tokens":1,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":1},"mode":"delta"}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:message","provider_item_id":null,"kind":"assistant_message","status":"completed","blocks":[{"type":"text","text":"xy"}]}
+{"event":"turn_completed","turn_id":"turn-1","status":"completed","stop_reason":{"kind":"end_turn","source":"provider","raw":"stop"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"delta"}

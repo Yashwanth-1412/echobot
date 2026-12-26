@@ -1,0 +1,6 @@
+data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}
+
+data: <html><body>502 Bad Gateway</body></html>
+
+data: [DONE]
+

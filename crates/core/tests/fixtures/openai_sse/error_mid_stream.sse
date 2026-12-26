@@ -1,0 +1,10 @@
+data: {"id":"gen-2","choices":[{"index":0,"delta":{"content":"Let me "}}]}
+
+data: {"id":"gen-2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}
+
+data: {"id":"gen-2","error":{"code":502,"message":"Provider disconnected"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ignored"}}]}
+
+data: [DONE]
+

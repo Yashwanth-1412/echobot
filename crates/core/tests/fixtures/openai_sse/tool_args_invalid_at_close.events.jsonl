@@ -1,0 +1,14 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":"call_a","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_a","name":"write","sandbox_owner":"echobot","json_fragment":"{\"path\":\"notes.md\",\"content\":\"unfin"}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-0","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_a","name":null,"sandbox_owner":"echobot","json_fragment":"ished"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_b","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-1","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_b","name":"read","sandbox_owner":"echobot","json_fragment":"{\"path\":\"a.md\",\"path\":\"/etc/passwd\"}"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-2","provider_item_id":"call_c","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-2","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"call_c","name":"list","sandbox_owner":"echobot","json_fragment":""}}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-0","provider_item_id":"call_a","kind":"tool_call","status":"failed","blocks":[{"type":"tool_use","tool_call_id":"call_a","name":"write","arguments_json":"{\"path\":\"notes.md\",\"content\":\"unfinished","arguments_complete":false,"sandbox_owner":"echobot"}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_b","kind":"tool_call","status":"failed","blocks":[{"type":"tool_use","tool_call_id":"call_b","name":"read","arguments_json":"{\"path\":\"a.md\",\"path\":\"/etc/passwd\"}","arguments_complete":false,"sandbox_owner":"echobot"}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-2","provider_item_id":"call_c","kind":"tool_call","status":"failed","blocks":[{"type":"tool_use","tool_call_id":"call_c","name":"list","arguments_json":"","arguments_complete":false,"sandbox_owner":"echobot"}]}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"tool call call_a (write) has invalid arguments: unterminated JSON string"}}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"tool call call_b (read) has invalid arguments: duplicate JSON object key: path"}}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"tool call call_c (list) has invalid arguments: arguments are not a JSON object"}}
+{"event":"turn_completed","turn_id":"turn-1","status":"completed","stop_reason":{"kind":"max_tokens","source":"provider","raw":"length"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"cumulative"}
