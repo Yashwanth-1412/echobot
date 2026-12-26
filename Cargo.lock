@@ -284,15 +284,19 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "bytes",
  "chacha20poly1305",
  "core",
  "directories",
+ "futures-util",
  "getrandom 0.4.4",
  "keyring",
+ "reqwest",
  "rusqlite",
  "secret-service",
  "serde",
  "serde_json",
+ "tokio",
  "zeroize",
 ]
 
