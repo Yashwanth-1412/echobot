@@ -24,7 +24,7 @@ zeroize = "1.9"
 secret-service = { version = "5.2", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 
 [lints]
 workspace = true

@@ -5,13 +5,14 @@
 //! `RuntimeHandle` is `Clone + Send + Sync` and owns the single-threaded
 //! SQLite connection behind a mutex plus per-thread session state. Streaming
 //! provider deltas are coalesced inside a bounded 16–50 ms window before they
-//! are sequenced, redacted, persisted in batches, and broadcast to live
-//! subscribers.
+//! are redacted, sequenced, persisted in batches, and broadcast to live
+//! subscribers. Each block is redacted as one stream: text is released once
+//! later fragments can no longer change its redaction, and every way a turn
+//! can end releases what is still held.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -24,9 +25,9 @@ use core::protocol::{
 use core::reducers::ReducedEvent;
 use futures_util::future::{Either, select};
 use tokio::sync::{mpsc, watch};
-use zeroize::Zeroizing;
 
 use crate::chat_model::{ChatModel, ChatModelRequest, ModelInfo};
+use crate::secrets::redactor::RedactionStream;
 use crate::secrets::{
     MaskedSecret, SecretBackendKind, SecretError, SecretKey, SecretRedactor, SecretStore,
     SecretStoreStatus, SecretValue,
@@ -49,48 +50,6 @@ pub const DEFAULT_SNAPSHOT_COMPACTION_THRESHOLD: usize = 256;
 const SUBSCRIPTION_CAPACITY: usize = 256;
 const MODEL_EVENT_CHANNEL_CAPACITY: usize = 64;
 const MAX_ERROR_DETAIL_BYTES: usize = 4096;
-const FIELD_SCAN_BYTES: usize = 256;
-
-const AUTH_SCHEMES: [&str; 4] = ["apikey", "basic", "bearer", "token"];
-
-const KEY_PREFIXES: [&str; 9] = [
-    "AIza",
-    "gho_",
-    "ghp_",
-    "ghs_",
-    "github_pat_",
-    "gsk_",
-    "sk-",
-    "xoxb-",
-    "xoxp-",
-];
-
-const CREDENTIAL_FIELD_NAMES: [&str; 24] = [
-    "access_token",
-    "access-token",
-    "accesstoken",
-    "api_key",
-    "api-key",
-    "apikey",
-    "auth_token",
-    "auth-token",
-    "authtoken",
-    "authorization",
-    "client_secret",
-    "client-secret",
-    "clientsecret",
-    "id_token",
-    "id-token",
-    "idtoken",
-    "passphrase",
-    "password",
-    "refresh_token",
-    "refresh-token",
-    "refreshtoken",
-    "secret_key",
-    "secret-key",
-    "secretkey",
-];
 
 /// Configuration for [`RuntimeHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,7 +300,7 @@ impl fmt::Debug for RuntimeHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuntimeHandle")
             .field("config", &self.inner.config)
-            .field("shutdown", &self.inner.shutdown.load(Ordering::SeqCst))
+            .field("shutdown", &self.is_shutdown())
             .finish_non_exhaustive()
     }
 }
@@ -352,10 +311,25 @@ struct RuntimeInner {
     chat_model: Arc<dyn ChatModel>,
     config: RuntimeConfig,
     redactor: Arc<SecretRedactor>,
-    secret_forms: Mutex<Vec<Zeroizing<String>>>,
     threads: Mutex<HashMap<ThreadId, ThreadStateHandle>>,
     tasks: Mutex<Vec<watch::Receiver<bool>>>,
-    shutdown: AtomicBool,
+    lifecycle: watch::Sender<Lifecycle>,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    /// Writes in flight, which shutdown waits for.
+    admitted: usize,
+    shutting_down: bool,
+}
+
+/// An admitted write, counted until dropped.
+struct Admission<'a>(&'a watch::Sender<Lifecycle>);
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|lifecycle| lifecycle.admitted -= 1);
+    }
 }
 
 type ThreadStateHandle = Arc<Mutex<ThreadState>>;
@@ -401,84 +375,79 @@ enum DeltaKind {
 }
 
 struct StreamState {
-    raw: Zeroizing<String>,
-    emitted_raw: usize,
-    emitted_redacted_len: usize,
+    redaction: RedactionStream,
     name: Option<String>,
     sandbox_owner: SandboxOwner,
+    /// Whether a delta has created this stream's block.
+    opened: bool,
     finalized: bool,
 }
 
 impl StreamState {
     fn new(sandbox_owner: SandboxOwner) -> Self {
         Self {
-            raw: Zeroizing::new(String::new()),
-            emitted_raw: 0,
-            emitted_redacted_len: 0,
+            redaction: RedactionStream::default(),
             name: None,
             sandbox_owner,
+            opened: false,
             finalized: false,
         }
     }
 
-    fn next_delta(
-        &mut self,
-        redactor: &SecretRedactor,
-        forms: &[Zeroizing<String>],
-    ) -> Option<String> {
-        let safe_end = if self.finalized {
-            self.raw.len()
+    fn release(&mut self, redactor: &SecretRedactor) -> String {
+        if self.finalized {
+            self.redaction.finish(redactor)
         } else {
-            safe_stream_prefix_end(&self.raw, forms).max(self.emitted_raw)
-        };
-        if safe_end <= self.emitted_raw {
-            return None;
+            self.redaction.release(redactor)
         }
-        let prefix = self.raw.get(..safe_end)?;
-        let redacted = redactor.redact(prefix);
-        let delta = if self.emitted_redacted_len <= redacted.len()
-            && redacted.is_char_boundary(self.emitted_redacted_len)
-        {
-            redacted
-                .get(self.emitted_redacted_len..)
-                .map(str::to_owned)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        self.emitted_raw = safe_end;
-        self.emitted_redacted_len = redacted.len();
-        if delta.is_empty() { None } else { Some(delta) }
     }
 
     fn block_delta_payload(
         &self,
+        redactor: &SecretRedactor,
         turn_id: &TurnId,
         key: &DeltaKey,
         fragment: String,
-    ) -> EventPayload {
+    ) -> Outgoing {
         let delta = match &key.kind {
             DeltaKind::Text => BlockDelta::TextDelta { text: fragment },
             DeltaKind::Thinking => BlockDelta::ThinkingDelta { text: fragment },
             DeltaKind::ToolArguments(tool_call_id) => BlockDelta::ToolArgumentsDelta {
-                tool_call_id: tool_call_id.clone(),
-                name: self.name.clone(),
+                tool_call_id: ToolCallId::new(redactor.redact(tool_call_id.as_str())),
+                name: self.name.as_ref().map(|name| redactor.redact(name)),
                 sandbox_owner: self.sandbox_owner,
                 json_fragment: fragment,
             },
         };
-        EventPayload::BlockDelta {
+        Outgoing::Streamed(EventPayload::BlockDelta {
             turn_id: turn_id.clone(),
             item_id: key.item_id.clone(),
             block_index: key.block_index,
             delta,
-        }
+        })
     }
 }
 
 enum PendingEvent {
     Delta(DeltaKey),
     Payload(EventPayload),
+}
+
+/// A payload on its way into persistence.
+enum Outgoing {
+    /// Redacted before it is persisted.
+    Raw(EventPayload),
+    /// A delta already redacted with its whole stream as context. Redacting the
+    /// fragment again on its own would mangle text split mid-word.
+    Streamed(EventPayload),
+}
+
+impl Outgoing {
+    fn payload(&self) -> &EventPayload {
+        match self {
+            Self::Raw(payload) | Self::Streamed(payload) => payload,
+        }
+    }
 }
 
 enum ProcessOutcome {
@@ -502,7 +471,8 @@ struct TurnProcessor<'a> {
     turn_id: &'a TurnId,
     state_handle: &'a ThreadStateHandle,
     pending: Vec<PendingEvent>,
-    streams: HashMap<DeltaKey, StreamState>,
+    /// In first-seen order, so finalization emits held text deterministically.
+    streams: Vec<(DeltaKey, StreamState)>,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -519,7 +489,7 @@ impl<'a> TurnProcessor<'a> {
             turn_id,
             state_handle,
             pending: Vec::new(),
-            streams: HashMap::new(),
+            streams: Vec::new(),
             deadline: None,
         }
     }
@@ -568,6 +538,7 @@ impl<'a> TurnProcessor<'a> {
                     Ok(ProcessOutcome::Continue)
                 }
                 BlockDelta::ReplaceBlock { block } => {
+                    self.supersede_streams(&item_id, block_index, &block);
                     let payload = EventPayload::BlockDelta {
                         turn_id: self.turn_id.clone(),
                         item_id,
@@ -587,22 +558,26 @@ impl<'a> TurnProcessor<'a> {
                 status,
                 blocks,
             } => {
-                self.finalize_streams_for_item(&item_id);
+                self.finalize_streams(|key| key.item_id == item_id);
+                self.flush(false)?;
+                self.streams.retain(|(key, _)| key.item_id != item_id);
                 self.pending
                     .push(PendingEvent::Payload(EventPayload::ItemCompleted {
                         turn_id,
-                        item_id: item_id.clone(),
+                        item_id,
                         provider_item_id,
                         kind,
                         status,
                         blocks,
                     }));
                 self.flush(false)?;
-                self.streams.retain(|key, _| key.item_id != item_id);
                 Ok(ProcessOutcome::Continue)
             }
             other => {
                 let terminal = matches!(other, EventPayload::TurnCompleted { .. });
+                if terminal {
+                    self.flush_held()?;
+                }
                 self.pending.push(PendingEvent::Payload(other));
                 self.flush(terminal)?;
                 if terminal {
@@ -621,15 +596,63 @@ impl<'a> TurnProcessor<'a> {
         name: Option<String>,
         sandbox_owner: SandboxOwner,
     ) {
-        let stream = self
+        let index = match self
             .streams
-            .entry(key.clone())
-            .or_insert_with(|| StreamState::new(sandbox_owner));
-        stream.raw.push_str(fragment);
+            .iter()
+            .position(|(existing, _)| existing == key)
+        {
+            Some(index) => index,
+            None => {
+                self.streams
+                    .push((key.clone(), StreamState::new(sandbox_owner)));
+                self.streams.len() - 1
+            }
+        };
+        let Some((_, stream)) = self.streams.get_mut(index) else {
+            return;
+        };
+        stream.redaction.push(fragment);
         stream.sandbox_owner = sandbox_owner;
         if stream.name.is_none() && name.is_some() {
             stream.name = name;
         }
+    }
+
+    /// Drops text still held for a replaced block, then continues from the
+    /// replacement so a secret split across it is still caught.
+    fn supersede_streams(&mut self, item_id: &ItemId, block_index: u32, block: &Block) {
+        self.streams
+            .retain(|(key, _)| &key.item_id != item_id || key.block_index != block_index);
+        let (kind, text, name, sandbox_owner) = match block {
+            Block::Text { text } => (DeltaKind::Text, text, None, SandboxOwner::Echobot),
+            Block::Thinking { text, .. } => {
+                (DeltaKind::Thinking, text, None, SandboxOwner::Echobot)
+            }
+            Block::ToolUse {
+                tool_call_id,
+                name,
+                arguments_json,
+                sandbox_owner,
+                ..
+            } => (
+                DeltaKind::ToolArguments(tool_call_id.clone()),
+                arguments_json,
+                Some(name.clone()),
+                *sandbox_owner,
+            ),
+            _ => return,
+        };
+        let mut stream = StreamState::new(sandbox_owner);
+        stream.redaction.push(text);
+        let _ = stream.redaction.finish(self.handle.inner.redactor.as_ref());
+        stream.name = name;
+        stream.opened = true;
+        let key = DeltaKey {
+            item_id: item_id.clone(),
+            block_index,
+            kind,
+        };
+        self.streams.push((key, stream));
     }
 
     fn schedule_delta(&mut self, key: DeltaKey) -> Result<(), RuntimeError> {
@@ -650,24 +673,69 @@ impl<'a> TurnProcessor<'a> {
         Ok(())
     }
 
-    fn finalize_streams_for_item(&mut self, item_id: &ItemId) {
-        let keys: Vec<DeltaKey> = self
-            .streams
-            .keys()
-            .filter(|key| &key.item_id == item_id)
-            .cloned()
-            .collect();
-        for key in keys {
-            if let Some(stream) = self.streams.get_mut(&key) {
-                stream.finalized = true;
+    fn finalize_streams(&mut self, matches: impl Fn(&DeltaKey) -> bool) {
+        for (key, stream) in &mut self.streams {
+            if !matches(key) {
+                continue;
             }
+            stream.finalized = true;
             let already_pending = self
                 .pending
                 .iter()
-                .any(|entry| matches!(entry, PendingEvent::Delta(existing) if existing == &key));
+                .any(|entry| matches!(entry, PendingEvent::Delta(existing) if existing == key));
             if !already_pending {
-                self.pending.push(PendingEvent::Delta(key));
+                self.pending.push(PendingEvent::Delta(key.clone()));
             }
+        }
+    }
+
+    /// Persists every held suffix, redacted as the end of its stream, so no
+    /// terminal path strands text.
+    fn flush_held(&mut self) -> Result<(), RuntimeError> {
+        self.finalize_streams(|_| true);
+        let flushed = self.flush(false);
+        self.streams.clear();
+        flushed
+    }
+
+    /// Creates any lower block whose text is still held, since the core rejects
+    /// a delta that skips past the current block count.
+    fn open_lower_blocks(&mut self, item_id: &ItemId, block_index: u32) -> Vec<Outgoing> {
+        let redactor = self.handle.inner.redactor.as_ref();
+        let mut lower: Vec<&mut (DeltaKey, StreamState)> = self
+            .streams
+            .iter_mut()
+            .filter(|(key, stream)| {
+                &key.item_id == item_id && key.block_index < block_index && !stream.opened
+            })
+            .collect();
+        lower.sort_by_key(|(key, _)| key.block_index);
+        lower
+            .into_iter()
+            .map(|(key, stream)| {
+                stream.opened = true;
+                stream.block_delta_payload(redactor, self.turn_id, key, String::new())
+            })
+            .collect()
+    }
+
+    fn release_delta(&mut self, key: &DeltaKey, outgoing: &mut Vec<Outgoing>) {
+        let redactor = self.handle.inner.redactor.as_ref();
+        let Some((_, stream)) = self
+            .streams
+            .iter_mut()
+            .find(|(existing, _)| existing == key)
+        else {
+            return;
+        };
+        let fragment = stream.release(redactor);
+        if fragment.is_empty() {
+            return;
+        }
+        stream.opened = true;
+        outgoing.extend(self.open_lower_blocks(&key.item_id, key.block_index));
+        if let Some((_, stream)) = self.streams.iter().find(|(existing, _)| existing == key) {
+            outgoing.push(stream.block_delta_payload(redactor, self.turn_id, key, fragment));
         }
     }
 
@@ -676,25 +744,21 @@ impl<'a> TurnProcessor<'a> {
             return Ok(());
         }
         self.deadline = None;
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() && !force_snapshot {
-            return Ok(());
-        }
-        let forms = lock(&self.handle.inner.secret_forms).clone();
         let mut payloads = Vec::new();
-        for entry in pending {
+        for entry in std::mem::take(&mut self.pending) {
             match entry {
-                PendingEvent::Delta(key) => {
-                    let Some(stream) = self.streams.get_mut(&key) else {
-                        continue;
-                    };
-                    if let Some(fragment) =
-                        stream.next_delta(self.handle.inner.redactor.as_ref(), &forms)
+                PendingEvent::Delta(key) => self.release_delta(&key, &mut payloads),
+                PendingEvent::Payload(payload) => {
+                    if let EventPayload::BlockDelta {
+                        item_id,
+                        block_index,
+                        ..
+                    } = &payload
                     {
-                        payloads.push(stream.block_delta_payload(self.turn_id, &key, fragment));
+                        payloads.extend(self.open_lower_blocks(item_id, *block_index));
                     }
+                    payloads.push(Outgoing::Raw(payload));
                 }
-                PendingEvent::Payload(payload) => payloads.push(payload),
             }
         }
         if payloads.is_empty() && !force_snapshot {
@@ -714,7 +778,7 @@ impl<'a> TurnProcessor<'a> {
     }
 
     fn finish_interrupted(&mut self) -> Result<(), RuntimeError> {
-        self.flush(false)?;
+        let held = self.flush_held();
         self.pending
             .push(PendingEvent::Payload(EventPayload::TurnCompleted {
                 turn_id: self.turn_id.clone(),
@@ -723,11 +787,12 @@ impl<'a> TurnProcessor<'a> {
                 usage: Usage::default(),
                 usage_mode: UsageUpdateMode::Cumulative,
             }));
-        self.flush(true)
+        let closed = self.flush(true);
+        held.and(closed)
     }
 
     fn finish_failed(&mut self, message: String) -> Result<(), RuntimeError> {
-        self.flush(false)?;
+        let held = self.flush_held();
         self.pending
             .push(PendingEvent::Payload(EventPayload::Error {
                 turn_id: Some(self.turn_id.clone()),
@@ -744,7 +809,8 @@ impl<'a> TurnProcessor<'a> {
                 usage: Usage::default(),
                 usage_mode: UsageUpdateMode::Cumulative,
             }));
-        self.flush(true)
+        let closed = self.flush(true);
+        held.and(closed)
     }
 }
 
@@ -771,10 +837,9 @@ impl RuntimeHandle {
                 chat_model,
                 config: config.validated(),
                 redactor: Arc::new(SecretRedactor::new()),
-                secret_forms: Mutex::new(Vec::new()),
                 threads: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Vec::new()),
-                shutdown: AtomicBool::new(false),
+                lifecycle: watch::Sender::new(Lifecycle::default()),
             }),
         }
     }
@@ -788,7 +853,7 @@ impl RuntimeHandle {
     /// Returns whether the runtime has been shut down.
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
-        self.inner.shutdown.load(Ordering::SeqCst)
+        self.inner.lifecycle.borrow().shutting_down
     }
 
     /// Returns the current credential store status for UI display.
@@ -814,7 +879,7 @@ impl RuntimeHandle {
         &self,
         provider: &ProviderInstance,
     ) -> Result<StoredProvider, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let key = SecretKey::for_provider(&provider.id).map_err(RuntimeError::secret)?;
         let secret = self.inner.secrets.get(&key).map_err(RuntimeError::secret)?;
         let (has_credential, masked_last4) = match secret {
@@ -869,7 +934,7 @@ impl RuntimeHandle {
     ///
     /// Returns a store or credential error when deletion fails.
     pub fn delete_provider(&self, id: &ProviderInstanceId) -> Result<bool, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let key = SecretKey::for_provider(id).map_err(RuntimeError::secret)?;
         let secret_deleted = self
             .inner
@@ -894,7 +959,7 @@ impl RuntimeHandle {
         provider_id: &ProviderInstanceId,
         secret: impl IntoSecretValue,
     ) -> Result<MaskedSecret, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let value = secret.into_secret_value();
         let key = SecretKey::for_provider(provider_id).map_err(RuntimeError::secret)?;
         self.inner
@@ -926,7 +991,7 @@ impl RuntimeHandle {
         &self,
         provider_id: &ProviderInstanceId,
     ) -> Result<bool, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let key = SecretKey::for_provider(provider_id).map_err(RuntimeError::secret)?;
         let deleted = self
             .inner
@@ -969,7 +1034,7 @@ impl RuntimeHandle {
     ///
     /// Returns a store error when validation or persistence fails.
     pub fn create_agent(&self, id: &AgentId, spec: &AgentSpec) -> Result<Agent, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let clean = self.redact_agent_spec(spec);
         let mut store = lock(&self.inner.store);
         store.create_agent(id, &clean).map_err(RuntimeError::store)
@@ -981,7 +1046,7 @@ impl RuntimeHandle {
     ///
     /// Returns a store error when validation or persistence fails.
     pub fn update_agent(&self, id: &AgentId, spec: &AgentSpec) -> Result<Agent, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let clean = self.redact_agent_spec(spec);
         let mut store = lock(&self.inner.store);
         store.update_agent(id, &clean).map_err(RuntimeError::store)
@@ -1014,33 +1079,15 @@ impl RuntimeHandle {
     ///
     /// Returns a store error when deletion fails.
     pub fn delete_agent(&self, id: &AgentId) -> Result<bool, RuntimeError> {
-        self.ensure_running()?;
-        let handles: Vec<ThreadStateHandle> = {
-            let mut map = lock(&self.inner.threads);
-            let keys: Vec<ThreadId> = {
-                let mut matched = Vec::new();
-                for (thread_id, handle) in map.iter() {
-                    let state = lock(handle);
-                    if &state.session.agent_id == id {
-                        matched.push(thread_id.clone());
-                    }
-                }
-                matched
-            };
-            keys.into_iter()
-                .filter_map(|thread_id| map.remove(&thread_id))
-                .collect()
-        };
-        for handle in handles {
-            let mut state = lock(&handle);
-            state.deleted = true;
-            if let Some(active) = state.active_turn.take() {
-                let _ = active.cancel.send(true);
-            }
-            state.clear_subscribers();
-        }
-        let mut store = lock(&self.inner.store);
-        store.delete_agent(id).map_err(RuntimeError::store)
+        let _admission = self.admit()?;
+        let map = lock(&self.inner.threads);
+        let owned: Vec<ThreadId> = lock(&self.inner.store)
+            .list_threads_for_agent(id)
+            .map_err(RuntimeError::store)?
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect();
+        self.delete_retiring(map, &owned, |store| store.delete_agent(id))
     }
 
     /// Creates a persistent thread row for an agent and initial model.
@@ -1055,7 +1102,7 @@ impl RuntimeHandle {
         title: &str,
         model: &ModelRef,
     ) -> Result<ThreadRecord, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let clean_title = self.inner.redactor.redact(title);
         let mut store = lock(&self.inner.store);
         store
@@ -1103,7 +1150,7 @@ impl RuntimeHandle {
     ///
     /// Returns a store error when the thread does not exist or persistence fails.
     pub fn rename_thread(&self, id: &ThreadId, title: &str) -> Result<ThreadRecord, RuntimeError> {
-        self.ensure_running()?;
+        let _admission = self.admit()?;
         let clean_title = self.inner.redactor.redact(title);
         let mut store = lock(&self.inner.store);
         store
@@ -1118,21 +1165,36 @@ impl RuntimeHandle {
     ///
     /// Returns a store error when deletion fails.
     pub fn delete_thread(&self, id: &ThreadId) -> Result<bool, RuntimeError> {
-        self.ensure_running()?;
-        let handle = {
-            let mut map = lock(&self.inner.threads);
-            map.remove(id)
-        };
-        if let Some(handle) = handle {
-            let mut state = lock(&handle);
-            state.deleted = true;
-            if let Some(active) = state.active_turn.take() {
-                let _ = active.cancel.send(true);
-            }
-            state.clear_subscribers();
+        let _admission = self.admit()?;
+        let map = lock(&self.inner.threads);
+        self.delete_retiring(map, std::slice::from_ref(id), |store| {
+            store.delete_thread(id)
+        })
+    }
+
+    /// Deletes rows and retires the affected thread states while holding the
+    /// thread map, so no concurrent load can resurrect a deleted thread. A
+    /// failed delete leaves runtime state untouched.
+    fn delete_retiring(
+        &self,
+        mut map: MutexGuard<'_, HashMap<ThreadId, ThreadStateHandle>>,
+        thread_ids: &[ThreadId],
+        delete: impl FnOnce(&mut Store) -> Result<bool, StoreError>,
+    ) -> Result<bool, RuntimeError> {
+        let handles: Vec<ThreadStateHandle> = thread_ids
+            .iter()
+            .filter_map(|thread_id| map.get(thread_id).cloned())
+            .collect();
+        let mut states: Vec<MutexGuard<'_, ThreadState>> =
+            handles.iter().map(|handle| lock(handle)).collect();
+        let deleted = delete(&mut lock(&self.inner.store)).map_err(RuntimeError::store)?;
+        for state in &mut states {
+            state.retire();
         }
-        let mut store = lock(&self.inner.store);
-        store.delete_thread(id).map_err(RuntimeError::store)
+        for thread_id in thread_ids {
+            map.remove(thread_id);
+        }
+        Ok(deleted)
     }
 
     /// Exports thread metadata, latest snapshot, and retained events.
@@ -1453,6 +1515,7 @@ impl RuntimeHandle {
             turn_id: turn_id.clone(),
             input: input.clone(),
         };
+        let _holds_off_shutdown = self.admit()?;
         let request = {
             let mut state = lock(&state_handle);
             if state.deleted {
@@ -1487,7 +1550,12 @@ impl RuntimeHandle {
                 status: ItemTerminalStatus::Completed,
                 blocks: input,
             });
-            self.persist_payloads_locked(thread_id, &mut state, initial, false)?;
+            self.persist_payloads_locked(
+                thread_id,
+                &mut state,
+                initial.into_iter().map(Outgoing::Raw).collect(),
+                false,
+            )?;
             let request = ChatModelRequest::from_turns(
                 turn_id.clone(),
                 state.session.model.model_id.clone(),
@@ -1562,63 +1630,68 @@ impl RuntimeHandle {
     /// Cancels all active turns, flushes their pending batches and terminal
     /// snapshots, waits for background turn tasks, and closes subscriptions.
     ///
+    /// Writes in flight when shutdown begins finish first; later ones fail
+    /// with [`RuntimeError::Shutdown`]. Concurrent calls all wait.
+    ///
     /// # Errors
     ///
     /// Shutdown currently completes cleanly and returns `Ok(())`.
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
-        let already_shutdown = self.inner.shutdown.swap(true, Ordering::SeqCst);
-        if already_shutdown {
-            return Ok(());
-        }
+        self.inner
+            .lifecycle
+            .send_modify(|lifecycle| lifecycle.shutting_down = true);
+        let mut lifecycle = self.inner.lifecycle.subscribe();
+        let _ = lifecycle
+            .wait_for(|lifecycle| lifecycle.admitted == 0)
+            .await;
         let states: Vec<ThreadStateHandle> = {
             let map = lock(&self.inner.threads);
             map.values().cloned().collect()
         };
-        let mut done_receivers = Vec::new();
-        for state_handle in states {
-            let mut state = lock(&state_handle);
-            let active = state.active_turn.take();
-            if let Some(active) = active {
+        for state_handle in &states {
+            if let Some(active) = lock(state_handle).active_turn.take() {
                 let _ = active.cancel.send(true);
-                done_receivers.push(active.done);
             }
         }
-        {
-            let mut tasks = lock(&self.inner.tasks);
-            done_receivers.extend(tasks.drain(..));
-        }
+        let done_receivers = lock(&self.inner.tasks).clone();
         for mut receiver in done_receivers {
             if receiver.wait_for(|finished| *finished).await.is_err() {
                 continue;
             }
         }
-        {
-            let mut map = lock(&self.inner.threads);
-            map.clear();
+        let mut map = lock(&self.inner.threads);
+        for state_handle in map.values() {
+            lock(state_handle).clear_subscribers();
         }
+        map.clear();
         Ok(())
     }
 
     fn ensure_running(&self) -> Result<(), RuntimeError> {
-        if self.inner.shutdown.load(Ordering::SeqCst) {
+        if self.is_shutdown() {
             Err(RuntimeError::Shutdown)
         } else {
             Ok(())
         }
     }
 
+    /// Admits a write that shutdown waits for until the guard drops.
+    fn admit(&self) -> Result<Admission<'_>, RuntimeError> {
+        let admitted = self.inner.lifecycle.send_if_modified(|lifecycle| {
+            if !lifecycle.shutting_down {
+                lifecycle.admitted += 1;
+            }
+            !lifecycle.shutting_down
+        });
+        if admitted {
+            Ok(Admission(&self.inner.lifecycle))
+        } else {
+            Err(RuntimeError::Shutdown)
+        }
+    }
+
     fn register_secret_value(&self, value: &SecretValue) {
         let _ = self.inner.redactor.register(value);
-        let forms = secret_value_forms(value);
-        let mut registry = lock(&self.inner.secret_forms);
-        for form in forms {
-            if !registry
-                .iter()
-                .any(|existing| existing.as_str() == form.as_str())
-            {
-                registry.push(form);
-            }
-        }
     }
 
     fn redact_agent_spec(&self, spec: &AgentSpec) -> AgentSpec {
@@ -1665,7 +1738,9 @@ impl RuntimeHandle {
             events_since_snapshot,
             deleted: false,
         }));
-        map.insert(thread_id.clone(), Arc::clone(&state));
+        if !self.is_shutdown() {
+            map.insert(thread_id.clone(), Arc::clone(&state));
+        }
         Ok(state)
     }
 
@@ -1673,7 +1748,7 @@ impl RuntimeHandle {
         &self,
         thread_id: &ThreadId,
         state: &mut ThreadState,
-        payloads: Vec<EventPayload>,
+        payloads: Vec<Outgoing>,
         force_snapshot: bool,
     ) -> Result<Vec<Event>, RuntimeError> {
         if state.deleted {
@@ -1681,18 +1756,23 @@ impl RuntimeHandle {
         }
         let terminal = payloads
             .iter()
-            .any(|payload| matches!(payload, EventPayload::TurnCompleted { .. }));
+            .any(|outgoing| matches!(outgoing.payload(), EventPayload::TurnCompleted { .. }));
         if payloads.is_empty() && !force_snapshot && !terminal {
             return Ok(Vec::new());
         }
         let mut candidate = state.session.clone();
         let mut events = Vec::with_capacity(payloads.len());
-        for payload in payloads {
+        for outgoing in payloads {
             let seq = candidate
                 .updated_seq
                 .next()
                 .map_err(|error| self.core_error(error.into()))?;
-            let clean_payload = redact_event_payload(self.inner.redactor.as_ref(), &payload);
+            let clean_payload = match outgoing {
+                Outgoing::Raw(payload) => {
+                    redact_event_payload(self.inner.redactor.as_ref(), &payload)
+                }
+                Outgoing::Streamed(payload) => payload,
+            };
             let event = Event {
                 seq,
                 id: EventId::new(format!("ev-{}", seq.as_u64())),
@@ -1751,11 +1831,17 @@ impl RuntimeHandle {
         payload: EventPayload,
         snapshot: bool,
     ) -> Result<(), RuntimeError> {
+        let _admission = self.admit()?;
         let mut state = lock(state_handle);
         if state.deleted {
             return Err(RuntimeError::ThreadNotFound(thread_id.to_string()));
         }
-        self.persist_payloads_locked(thread_id, &mut state, vec![payload], snapshot)?;
+        self.persist_payloads_locked(
+            thread_id,
+            &mut state,
+            vec![Outgoing::Raw(payload)],
+            snapshot,
+        )?;
         Ok(())
     }
 
@@ -1939,6 +2025,14 @@ impl ThreadState {
     fn clear_subscribers(&mut self) {
         self.subscribers.clear();
     }
+
+    fn retire(&mut self) {
+        self.deleted = true;
+        if let Some(active) = self.active_turn.take() {
+            let _ = active.cancel.send(true);
+        }
+        self.clear_subscribers();
+    }
 }
 
 async fn next_turn_step(
@@ -1988,36 +2082,6 @@ fn masked_suffix(masked: &MaskedSecret) -> Option<String> {
     }
 }
 
-fn secret_value_forms(value: &SecretValue) -> Vec<Zeroizing<String>> {
-    let raw = value.expose_secret();
-    let trimmed = raw.trim();
-    if trimmed.len() < 4 {
-        return Vec::new();
-    }
-    let mut forms = Vec::new();
-    for form in [raw, trimmed] {
-        push_unique_form(&mut forms, Zeroizing::new(form.to_owned()));
-        if let Ok(quoted) = serde_json::to_string(form) {
-            let quoted = Zeroizing::new(quoted);
-            if quoted.len() >= 2
-                && let Some(inner) = quoted.get(1..quoted.len() - 1)
-            {
-                push_unique_form(&mut forms, Zeroizing::new(inner.to_owned()));
-            }
-        }
-    }
-    forms
-}
-
-fn push_unique_form(forms: &mut Vec<Zeroizing<String>>, form: Zeroizing<String>) {
-    if !forms
-        .iter()
-        .any(|existing| existing.as_str() == form.as_str())
-    {
-        forms.push(form);
-    }
-}
-
 fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Some((scheme, rest)) = endpoint.split_once("://") else {
         return false;
@@ -2035,381 +2099,6 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
         authority.split(':').next().unwrap_or_default()
     };
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
-
-fn is_bearer_value_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-}
-
-fn ends_value_byte(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || matches!(
-            byte,
-            b'"' | b'\''
-                | b'`'
-                | b'\\'
-                | b','
-                | b';'
-                | b'&'
-                | b'|'
-                | b'}'
-                | b']'
-                | b')'
-                | b'<'
-                | b'>'
-        )
-}
-
-fn boundary_before(raw: &str, start: usize) -> bool {
-    if start == 0 {
-        return true;
-    }
-    match raw.as_bytes().get(start - 1) {
-        Some(&byte) => !is_word_byte(byte),
-        None => true,
-    }
-}
-
-fn safe_stream_prefix_end(raw: &str, forms: &[Zeroizing<String>]) -> usize {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut hold = len;
-    for form in forms {
-        let form_bytes = form.as_bytes();
-        let max_k = form_bytes.len().min(len);
-        let mut k = max_k;
-        while k > 0 {
-            let start = len - k;
-            if raw.is_char_boundary(start) && bytes.ends_with(&form_bytes[..k]) {
-                if start < hold {
-                    hold = start;
-                }
-                break;
-            }
-            k -= 1;
-        }
-    }
-    hold_credential_suffixes(raw, &mut hold);
-    hold_auth_suffixes(raw, &mut hold);
-    hold_prefixed_key_suffixes(raw, &mut hold);
-    hold_jwt_suffixes(raw, &mut hold);
-    while hold > 0 && !raw.is_char_boundary(hold) {
-        hold -= 1;
-    }
-    hold
-}
-
-fn hold_auth_suffixes(raw: &str, hold: &mut usize) {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    for scheme in AUTH_SCHEMES {
-        let scheme_bytes = scheme.as_bytes();
-        let max_k = scheme_bytes.len().min(len);
-        let mut k = max_k;
-        while k > 0 {
-            let start = len - k;
-            if raw.is_char_boundary(start)
-                && boundary_before(raw, start)
-                && bytes[start..].eq_ignore_ascii_case(&scheme_bytes[..k])
-            {
-                if start < *hold {
-                    *hold = start;
-                }
-                break;
-            }
-            k -= 1;
-        }
-    }
-    let scan_start = len.saturating_sub(FIELD_SCAN_BYTES);
-    let mut pos = scan_start;
-    let word = b"bearer";
-    while pos + word.len() <= len {
-        if bytes[pos..pos + word.len()].eq_ignore_ascii_case(word)
-            && raw.is_char_boundary(pos)
-            && boundary_before(raw, pos)
-        {
-            let mut after = pos + word.len();
-            while matches!(bytes.get(after), Some(b' ' | b'\t')) {
-                after += 1;
-            }
-            if bytes
-                .get(after..)
-                .is_some_and(|rest| rest.iter().all(|&byte| is_bearer_value_byte(byte)))
-            {
-                if pos < *hold {
-                    *hold = pos;
-                }
-                break;
-            }
-        }
-        pos += 1;
-    }
-}
-
-fn hold_prefixed_key_suffixes(raw: &str, hold: &mut usize) {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    for prefix in KEY_PREFIXES {
-        let prefix_bytes = prefix.as_bytes();
-        let max_k = prefix_bytes.len().min(len);
-        let mut k = max_k;
-        while k > 0 {
-            let start = len - k;
-            if raw.is_char_boundary(start)
-                && boundary_before(raw, start)
-                && bytes.get(start..) == Some(&prefix_bytes[..k])
-            {
-                if start < *hold {
-                    *hold = start;
-                }
-                break;
-            }
-            k -= 1;
-        }
-        let scan_start = len.saturating_sub(FIELD_SCAN_BYTES);
-        let mut pos = scan_start;
-        while pos + prefix_bytes.len() <= len {
-            if raw.is_char_boundary(pos)
-                && boundary_before(raw, pos)
-                && bytes.get(pos..pos + prefix_bytes.len()) == Some(prefix_bytes)
-            {
-                let after = pos + prefix_bytes.len();
-                if bytes
-                    .get(after..)
-                    .is_some_and(|rest| rest.iter().all(|&byte| is_token_byte(byte)))
-                {
-                    if pos < *hold {
-                        *hold = pos;
-                    }
-                    break;
-                }
-            }
-            pos += 1;
-        }
-    }
-}
-
-fn hold_jwt_suffixes(raw: &str, hold: &mut usize) {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let marker = b"eyJ";
-    let max_k = marker.len().min(len);
-    let mut k = max_k;
-    while k > 0 {
-        let start = len - k;
-        if raw.is_char_boundary(start)
-            && boundary_before(raw, start)
-            && bytes.get(start..) == Some(&marker[..k])
-        {
-            if start < *hold {
-                *hold = start;
-            }
-            break;
-        }
-        k -= 1;
-    }
-    let scan_start = len.saturating_sub(FIELD_SCAN_BYTES);
-    let mut pos = scan_start;
-    while pos + marker.len() <= len {
-        if raw.is_char_boundary(pos)
-            && boundary_before(raw, pos)
-            && bytes.get(pos..pos + marker.len()) == Some(marker)
-        {
-            let after = pos + marker.len();
-            if bytes
-                .get(after..)
-                .is_some_and(|rest| rest.iter().all(|&byte| is_token_byte(byte) || byte == b'.'))
-            {
-                if pos < *hold {
-                    *hold = pos;
-                }
-                break;
-            }
-        }
-        pos += 1;
-    }
-}
-
-fn normalized_field_name(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
-}
-
-fn hold_credential_suffixes(raw: &str, hold: &mut usize) {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let scan_start = len.saturating_sub(FIELD_SCAN_BYTES);
-    let canonical: Vec<String> = CREDENTIAL_FIELD_NAMES
-        .iter()
-        .map(|name| normalized_field_name(name))
-        .collect();
-    let mut start = scan_start;
-    while start < len {
-        if !raw.is_char_boundary(start) {
-            start += 1;
-            continue;
-        }
-        if !boundary_before(raw, start) {
-            start += 1;
-            continue;
-        }
-        let tail = &raw[start..];
-        let tail_bytes = tail.as_bytes();
-        let partial_name = tail_bytes
-            .iter()
-            .all(|&byte| is_word_byte(byte) || byte == b'-');
-        if partial_name && !tail.is_empty() {
-            let normalized = normalized_field_name(tail);
-            if !normalized.is_empty()
-                && canonical
-                    .iter()
-                    .any(|name| name.starts_with(normalized.as_str()))
-            {
-                if start < *hold {
-                    *hold = start;
-                }
-                return;
-            }
-        }
-        for field_name in CREDENTIAL_FIELD_NAMES {
-            let field_bytes = field_name.as_bytes();
-            if tail_bytes.len() >= field_bytes.len()
-                && tail_bytes[..field_bytes.len()].eq_ignore_ascii_case(field_bytes)
-                && field_assignment_open(&tail[field_bytes.len()..])
-            {
-                if start < *hold {
-                    *hold = start;
-                }
-                return;
-            }
-        }
-        start += 1;
-    }
-}
-
-enum FieldQuote {
-    Normal(u8),
-    EscapedDouble,
-}
-
-fn field_assignment_open(rest: &str) -> bool {
-    let bytes = rest.as_bytes();
-    let mut pos = 0;
-    skip_layout_bytes(bytes, &mut pos);
-    if bytes.get(pos) == Some(&b'>') {
-        pos += 1;
-    }
-    skip_layout_bytes(bytes, &mut pos);
-    match bytes.get(pos) {
-        Some(b':' | b'=') => pos += 1,
-        None => return true,
-        _ => return false,
-    }
-    if bytes.get(pos) == Some(&b'>') {
-        pos += 1;
-    }
-    skip_layout_bytes(bytes, &mut pos);
-    if bytes
-        .get(pos..)
-        .is_some_and(|slice| slice.starts_with(b"Some("))
-    {
-        pos += 5;
-    }
-    skip_blanks(bytes, &mut pos);
-    let quote = match (bytes.get(pos), bytes.get(pos + 1)) {
-        (Some(b'\\'), Some(b'"')) => {
-            pos += 2;
-            Some(FieldQuote::EscapedDouble)
-        }
-        (Some(b'"'), _) => {
-            pos += 1;
-            Some(FieldQuote::Normal(b'"'))
-        }
-        (Some(b'\''), _) => {
-            pos += 1;
-            Some(FieldQuote::Normal(b'\''))
-        }
-        _ => None,
-    };
-    let mut value_start = pos;
-    for scheme in AUTH_SCHEMES {
-        let scheme_bytes = scheme.as_bytes();
-        let matches_scheme = bytes.get(value_start..).is_some_and(|slice| {
-            slice.len() > scheme_bytes.len()
-                && slice[..scheme_bytes.len()].eq_ignore_ascii_case(scheme_bytes)
-                && matches!(slice.get(scheme_bytes.len()), Some(b' ' | b'\t'))
-        });
-        if matches_scheme {
-            let mut updated = value_start + scheme_bytes.len();
-            skip_blanks(bytes, &mut updated);
-            value_start = updated;
-            break;
-        }
-    }
-    if value_start >= bytes.len() {
-        return true;
-    }
-    match quote {
-        Some(FieldQuote::Normal(delimiter)) => {
-            let mut cursor = value_start;
-            while cursor < bytes.len() {
-                let byte = bytes[cursor];
-                if byte == b'\\' && cursor + 1 < bytes.len() {
-                    cursor += 2;
-                    continue;
-                }
-                if byte == delimiter {
-                    return false;
-                }
-                cursor += 1;
-            }
-            true
-        }
-        Some(FieldQuote::EscapedDouble) => {
-            let mut cursor = value_start;
-            while cursor + 1 < bytes.len() {
-                if bytes[cursor] == b'\\' && bytes[cursor + 1] == b'"' {
-                    return false;
-                }
-                if bytes[cursor] == b'\\' {
-                    cursor += 2;
-                } else {
-                    cursor += 1;
-                }
-            }
-            true
-        }
-        None => !bytes[value_start..]
-            .iter()
-            .any(|&byte| ends_value_byte(byte)),
-    }
-}
-
-fn skip_blanks(bytes: &[u8], pos: &mut usize) {
-    while matches!(bytes.get(*pos), Some(b' ' | b'\t')) {
-        *pos += 1;
-    }
-}
-
-fn skip_layout_bytes(bytes: &[u8], pos: &mut usize) {
-    loop {
-        match (bytes.get(*pos), bytes.get(*pos + 1)) {
-            (Some(byte), _) if byte.is_ascii_whitespace() => *pos += 1,
-            (Some(b'\\'), Some(b'n' | b'r' | b't')) => *pos += 2,
-            _ => return,
-        }
-    }
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {

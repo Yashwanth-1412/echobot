@@ -3,7 +3,7 @@ use std::error::Error;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -1146,6 +1146,635 @@ async_test!(runtime_list_models_keyed_and_local_ollama, {
     runtime.shutdown().await?;
     Ok(())
 });
+
+const STREAM_SECRET: &str = "SecretKeyValue_9876543210";
+
+fn run_multi_threaded<F>(future: F) -> TestResult
+where
+    F: Future<Output = TestResult>,
+{
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
+fn seed_local_agent(
+    runtime: &RuntimeHandle,
+) -> Result<(ProviderInstanceId, AgentId), Box<dyn Error>> {
+    let provider_id = ProviderInstanceId::new("local");
+    runtime.upsert_provider(&provider_instance(
+        "local",
+        ProviderKind::OpenAiCompatible,
+        "Local",
+        Some("http://127.0.0.1:11434/v1"),
+    ))?;
+    let agent_id = AgentId::new("agent");
+    runtime.create_agent(&agent_id, &agent_spec(&provider_id))?;
+    Ok((provider_id, agent_id))
+}
+
+fn user_input() -> Vec<Block> {
+    vec![Block::Text {
+        text: "go".to_owned(),
+    }]
+}
+
+fn block_delta(turn_id: &TurnId, item_id: &ItemId, block_index: u32, delta: BlockDelta) -> Step {
+    Step::Emit(EventPayload::BlockDelta {
+        turn_id: turn_id.clone(),
+        item_id: item_id.clone(),
+        block_index,
+        delta,
+    })
+}
+
+fn usage_marker(turn_id: &TurnId) -> Step {
+    Step::Emit(EventPayload::UsageUpdated {
+        turn_id: turn_id.clone(),
+        usage: Usage::default(),
+        mode: UsageUpdateMode::Cumulative,
+    })
+}
+
+fn delta_text(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::BlockDelta {
+                delta: BlockDelta::TextDelta { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn item_blocks(
+    runtime: &RuntimeHandle,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> Result<Vec<Block>, Box<dyn Error>> {
+    let resume = runtime.resume_thread(thread_id, Cursor::ZERO)?;
+    let session = resume.snapshot.replay_into_session(&resume.events)?;
+    session
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .find(|item| &item.id == item_id)
+        .map(|item| item.blocks.clone())
+        .ok_or_else(|| fail("missing item"))
+}
+
+fn block_text(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+async_test!(runtime_streaming_never_releases_split_credentials, {
+    let temp = TempDir::new("split-credentials")?;
+    let db_path = temp.db_path();
+    let fake = Arc::new(FakeChatModel::new());
+    let runtime = RuntimeHandle::new(
+        Store::open(&db_path)?,
+        Arc::new(MemorySecretStore::new()),
+        fake.clone(),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+    );
+    let (provider_id, agent_id) = seed_local_agent(&runtime)?;
+    runtime.set_provider_secret(&provider_id, "pässwörd-🔑-Kx93")?;
+    let thread_id = ThreadId::new("thread-split");
+    let model = ModelRef::new(provider_id, "local-model");
+    runtime.create_thread(&thread_id, &agent_id, "Split", &model)?;
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+
+    let cases: [(&[&str], &[&str], &str); 9] = [
+        (
+            &["_Bearer ", "abc", "defg", "h"],
+            &["abcdefg"],
+            "_Bearer [REDACTED]",
+        ),
+        (
+            &["_sk-", "proj", "Qm4t", "Zr8wLp"],
+            &["projQm4t", "Zr8wLp"],
+            "_[REDACTED]",
+        ),
+        (
+            &["_Authorization: Bas", "ic dXNl", "cjpw", "YXNz\n"],
+            &["dXNlcjpw", "cjpwYXNz"],
+            "_Authorization: Basic [REDACTED]\n",
+        ),
+        (
+            &["{\"auth", "Token\":\"", "Hv62", "nTc9Qa\"}"],
+            &["Hv62nTc9", "nTc9Qa"],
+            "{\"authToken\":\"[REDACTED]\"}",
+        ),
+        (
+            &["MY_API_K", "EY: Bea", "rer Wd7u", "Jm2x"],
+            &["Wd7uJm2x"],
+            "MY_API_KEY: Bearer [REDACTED]",
+        ),
+        (
+            &["jwt=e", "yJhbGciOiJ9", ".eyJzdWIiOiIxIn0", ".c2lnbmF0dXJl"],
+            &["eyJhbGciOiJ9", "c2lnbmF0"],
+            "jwt=[REDACTED]",
+        ),
+        (
+            &["ключ_Bearer ", "Yb5n", "Rk8sé 🔑"],
+            &["Yb5nRk8s"],
+            "ключ_Bearer [REDACTED]é 🔑",
+        ),
+        (
+            &["🔑 päss", "wörd-🔑", "-Kx93 ünd"],
+            &["wörd-🔑", "🔑-Kx93"],
+            "🔑 [REDACTED] ünd",
+        ),
+        (
+            &["a ri", "sk-assessment-report"],
+            &[],
+            "a risk-assessment-report",
+        ),
+    ];
+    for (index, (fragments, forbidden, expected)) in cases.into_iter().enumerate() {
+        let turn_id = TurnId::new(format!("turn-{index}"));
+        let item_id = ItemId::new(format!("turn-{index}:message"));
+        let mut script = vec![item_started(&turn_id, &item_id)];
+        for fragment in fragments {
+            script.push(text_delta(&turn_id, &item_id, fragment));
+            script.push(Step::Delay(Duration::from_millis(35)));
+        }
+        script.push(item_completed(&turn_id, &item_id, fragments.concat()));
+        script.push(turn_completed(
+            &turn_id,
+            TurnTerminalStatus::Completed,
+            StopReason::from_raw("stop"),
+            1,
+        ));
+        fake.push_script(script);
+        runtime
+            .start_turn(&thread_id, turn_id.clone(), user_input())
+            .await?;
+        let events =
+            collect_turn_until_completed(&mut subscription, &turn_id, Duration::from_secs(5))
+                .await?;
+        assert_no_secret_in_events(&events, forbidden)?;
+        let deltas = delta_text(&events);
+        assert_eq!(deltas.concat(), expected, "{fragments:?} {deltas:?}");
+        for delta in &deltas {
+            let leftover = delta.replace("[REDACTED]", "");
+            assert!(!leftover.contains("ED]"), "cut placeholder: {deltas:?}");
+        }
+        assert_eq!(
+            block_text(&item_blocks(&runtime, &thread_id, &item_id)?),
+            expected
+        );
+        let export = serde_json::to_string(&runtime.export_thread(&thread_id)?)?;
+        for secret in forbidden {
+            assert!(!export.contains(secret), "export leaked {secret}");
+            assert_bytes_absent(&db_path, secret)?;
+        }
+    }
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Interrupt,
+    ModelError,
+    EndOfStream,
+    ProviderCompleted,
+    ProviderFailed,
+    ProviderInterrupted,
+}
+
+async_test!(runtime_every_terminal_path_flushes_held_text, {
+    let temp = TempDir::new("terminal-flush")?;
+    let db_path = temp.db_path();
+    let fake = Arc::new(FakeChatModel::new());
+    let runtime = RuntimeHandle::new(
+        Store::open(&db_path)?,
+        Arc::new(MemorySecretStore::new()),
+        fake.clone(),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+    );
+    let (provider_id, agent_id) = seed_local_agent(&runtime)?;
+    runtime.set_provider_secret(&provider_id, STREAM_SECRET)?;
+    let model = ModelRef::new(provider_id, "local-model");
+
+    let endings = [
+        Ending::Interrupt,
+        Ending::ModelError,
+        Ending::EndOfStream,
+        Ending::ProviderCompleted,
+        Ending::ProviderFailed,
+        Ending::ProviderInterrupted,
+    ];
+    let streams: [(&[&str], &str); 2] = [
+        (&["visible SecretKey"], "visible SecretKey"),
+        (
+            &["visible SecretKeyValue_98", "76543210"],
+            "visible [REDACTED]",
+        ),
+    ];
+    for (ending_index, ending) in endings.into_iter().enumerate() {
+        for (stream_index, (fragments, expected)) in streams.into_iter().enumerate() {
+            let label = format!("{ending_index}-{stream_index}");
+            let thread_id = ThreadId::new(format!("thread-{label}"));
+            runtime.create_thread(&thread_id, &agent_id, "Terminal", &model)?;
+            let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+            let turn_id = TurnId::new(format!("turn-{label}"));
+            let item_id = ItemId::new(format!("turn-{label}:message"));
+            let mut script = vec![item_started(&turn_id, &item_id)];
+            for fragment in fragments {
+                script.push(text_delta(&turn_id, &item_id, fragment));
+                script.push(Step::Delay(Duration::from_millis(35)));
+            }
+            script.push(usage_marker(&turn_id));
+            let provider_end =
+                |status| turn_completed(&turn_id, status, StopReason::from_raw("stop"), 1);
+            script.push(match ending {
+                Ending::Interrupt => Step::WaitForCancel,
+                Ending::ModelError => Step::FailModel("boom".to_owned()),
+                Ending::EndOfStream => Step::Delay(Duration::ZERO),
+                Ending::ProviderCompleted => provider_end(TurnTerminalStatus::Completed),
+                Ending::ProviderFailed => provider_end(TurnTerminalStatus::Failed),
+                Ending::ProviderInterrupted => provider_end(TurnTerminalStatus::Interrupted),
+            });
+            fake.push_script(script);
+            runtime
+                .start_turn(&thread_id, turn_id.clone(), user_input())
+                .await?;
+            let mut events = Vec::new();
+            while !events
+                .iter()
+                .any(|event: &Event| matches!(event.payload, EventPayload::UsageUpdated { .. }))
+            {
+                let batch = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                    .await
+                    .map_err(|_| fail("timed out waiting for usage marker"))?
+                    .ok_or_else(|| fail("subscription closed"))?;
+                events.extend(batch.events);
+            }
+            if matches!(ending, Ending::Interrupt) {
+                runtime.interrupt_turn(&thread_id).await?;
+            }
+            if !events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::TurnCompleted { .. }))
+            {
+                events.extend(
+                    collect_turn_until_completed(
+                        &mut subscription,
+                        &turn_id,
+                        Duration::from_secs(5),
+                    )
+                    .await?,
+                );
+            }
+            assert_one_contiguous_sequence(&events)?;
+            let deltas = delta_text(&events);
+            assert_eq!(deltas.concat(), expected, "{ending:?} {deltas:?}");
+            assert_eq!(
+                block_text(&item_blocks(&runtime, &thread_id, &item_id)?),
+                expected,
+                "{ending:?}"
+            );
+            assert_no_secret_in_events(&events, &[STREAM_SECRET, "SecretKeyValue_98"])?;
+            assert_bytes_absent(&db_path, STREAM_SECRET)?;
+            assert_bytes_absent(&db_path, "SecretKeyValue_98")?;
+        }
+    }
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+async_test!(runtime_held_blocks_keep_order_and_replacement_wins, {
+    let fake = Arc::new(FakeChatModel::new());
+    let runtime = RuntimeHandle::new(
+        Store::open_in_memory()?,
+        Arc::new(MemorySecretStore::new()),
+        fake.clone(),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+    );
+    let (provider_id, agent_id) = seed_local_agent(&runtime)?;
+    runtime.set_provider_secret(&provider_id, STREAM_SECRET)?;
+    let thread_id = ThreadId::new("thread-blocks");
+    let model = ModelRef::new(provider_id, "local-model");
+    runtime.create_thread(&thread_id, &agent_id, "Blocks", &model)?;
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+
+    let run = |turn: &str, deltas: Vec<(u32, BlockDelta)>| {
+        let turn_id = TurnId::new(turn);
+        let item_id = ItemId::new(format!("{turn}:message"));
+        let mut script = vec![item_started(&turn_id, &item_id)];
+        for (block_index, delta) in deltas {
+            script.push(block_delta(&turn_id, &item_id, block_index, delta));
+            script.push(Step::Delay(Duration::from_millis(35)));
+        }
+        script.push(turn_completed(
+            &turn_id,
+            TurnTerminalStatus::Failed,
+            StopReason::from_raw("stop"),
+            1,
+        ));
+        fake.push_script(script);
+        (turn_id, item_id)
+    };
+    let text = |text: &str| BlockDelta::TextDelta {
+        text: text.to_owned(),
+    };
+    let replace = |text: &str| BlockDelta::ReplaceBlock {
+        block: Block::Text {
+            text: text.to_owned(),
+        },
+    };
+    let thinking = BlockDelta::ThinkingDelta {
+        text: "Bear".to_owned(),
+    };
+
+    let cases = [
+        (
+            vec![(0, thinking), (1, text("answer. "))],
+            vec![
+                Block::Thinking {
+                    text: "Bear".to_owned(),
+                    redacted: false,
+                },
+                Block::Text {
+                    text: "answer. ".to_owned(),
+                },
+            ],
+        ),
+        (
+            vec![(0, text("SecretKey")), (0, replace("replaced"))],
+            vec![Block::Text {
+                text: "replaced".to_owned(),
+            }],
+        ),
+        (
+            vec![
+                (0, replace("key SecretKeyValue_98")),
+                (0, text("76543210 end")),
+            ],
+            vec![Block::Text {
+                text: "key SecretKeyValue_98[REDACTED] end".to_owned(),
+            }],
+        ),
+    ];
+    for (index, (deltas, expected)) in cases.into_iter().enumerate() {
+        let (turn_id, item_id) = run(&format!("turn-{index}"), deltas);
+        runtime
+            .start_turn(&thread_id, turn_id.clone(), user_input())
+            .await?;
+        let events =
+            collect_turn_until_completed(&mut subscription, &turn_id, Duration::from_secs(5))
+                .await?;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::Error { .. })),
+            "{events:?}"
+        );
+        assert_eq!(item_blocks(&runtime, &thread_id, &item_id)?, expected);
+    }
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+#[derive(Default)]
+struct StallingChatModel {
+    live: Arc<AtomicUsize>,
+}
+
+struct LiveStream(Arc<AtomicUsize>);
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ChatModel for StallingChatModel {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::chat_model_default()
+    }
+
+    fn stream_turn<'a>(
+        &'a self,
+        _endpoint: &'a str,
+        request: ChatModelRequest,
+        _api_key: Option<&'a str>,
+        mut cancel: watch::Receiver<bool>,
+        sink: mpsc::Sender<ReducedEvent>,
+    ) -> ChatModelFuture<'a, Result<(), ChatModelError>> {
+        Box::pin(async move {
+            self.live.fetch_add(1, Ordering::SeqCst);
+            let _live = LiveStream(Arc::clone(&self.live));
+            let item_id = ItemId::new(format!("{}:message", request.turn_id.as_str()));
+            for (index, step) in [
+                item_started(&request.turn_id, &item_id),
+                text_delta(&request.turn_id, &item_id, "partial "),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Step::Emit(payload) = step {
+                    let event = ReducedEvent {
+                        id: EventId::new(format!("stall-{index}")),
+                        payload,
+                    };
+                    sink.send(event)
+                        .await
+                        .map_err(|_| ChatModelError::SinkClosed)?;
+                }
+            }
+            while !*cancel.borrow() && cancel.changed().await.is_ok() {}
+            Ok(())
+        })
+    }
+
+    fn list_models<'a>(
+        &'a self,
+        _endpoint: &'a str,
+        _api_key: Option<&'a str>,
+    ) -> ChatModelFuture<'a, Result<Vec<ModelInfo>, ChatModelError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+async fn wait_for_no_live_streams(model: &StallingChatModel) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while model.live.load(Ordering::SeqCst) != 0 {
+        if tokio::time::Instant::now() > deadline {
+            return Err(fail("provider stream left running"));
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+#[test]
+fn runtime_shutdown_never_orphans_a_concurrent_start_turn() -> TestResult {
+    run_multi_threaded(async {
+        const THREADS: usize = 4;
+        for iteration in 0..200_u64 {
+            let model = Arc::new(StallingChatModel::default());
+            let runtime = RuntimeHandle::new(
+                Store::open_in_memory()?,
+                Arc::new(MemorySecretStore::new()),
+                model.clone(),
+                RuntimeConfig::default(),
+            );
+            let (provider_id, agent_id) = seed_local_agent(&runtime)?;
+            let model_ref = ModelRef::new(provider_id, "local-model");
+            let thread_ids: Vec<ThreadId> = (0..THREADS)
+                .map(|index| ThreadId::new(format!("thread-{index}")))
+                .collect();
+            for thread_id in &thread_ids {
+                runtime.create_thread(thread_id, &agent_id, "Race", &model_ref)?;
+            }
+            let barrier = Arc::new(tokio::sync::Barrier::new(THREADS + 1));
+            let starts: Vec<_> = thread_ids
+                .iter()
+                .map(|thread_id| {
+                    let runtime = runtime.clone();
+                    let thread_id = thread_id.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        runtime
+                            .start_turn(&thread_id, TurnId::new("turn"), user_input())
+                            .await
+                    })
+                })
+                .collect();
+            barrier.wait().await;
+            std::thread::sleep(Duration::from_micros(iteration % 40 * 25));
+            runtime.shutdown().await?;
+            let live_at_return = model.live.load(Ordering::SeqCst);
+            let mut seqs_at_return = Vec::new();
+            for thread_id in &thread_ids {
+                seqs_at_return.push(runtime.resume_thread(thread_id, Cursor::ZERO)?.last_seq);
+            }
+            assert_eq!(live_at_return, 0, "iteration {iteration}");
+
+            let mut outcomes = Vec::new();
+            for start in starts {
+                outcomes.push(start.await?);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                model.live.load(Ordering::SeqCst),
+                0,
+                "iteration {iteration}"
+            );
+            for ((thread_id, outcome), seq_at_return) in
+                thread_ids.iter().zip(outcomes).zip(seqs_at_return)
+            {
+                let resume = runtime.resume_thread(thread_id, Cursor::ZERO)?;
+                assert_eq!(resume.last_seq, seq_at_return, "write after shutdown");
+                let session = resume.snapshot.replay_into_session(&resume.events)?;
+                match outcome {
+                    Ok(()) => assert_eq!(
+                        session.status,
+                        core::protocol::SessionStatus::Idle,
+                        "iteration {iteration}: turn left running"
+                    ),
+                    Err(RuntimeError::Shutdown) => assert_eq!(resume.last_seq, Seq::ZERO),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn runtime_delete_racing_start_and_open_leaves_nothing_behind() -> TestResult {
+    run_multi_threaded(async {
+        let temp = TempDir::new("delete-race")?;
+        let db_path = temp.db_path();
+        let model = Arc::new(StallingChatModel::default());
+        let runtime = RuntimeHandle::new(
+            Store::open(&db_path)?,
+            Arc::new(MemorySecretStore::new()),
+            model.clone(),
+            RuntimeConfig::default(),
+        );
+        let (provider_id, _) = seed_local_agent(&runtime)?;
+        let model_ref = ModelRef::new(provider_id.clone(), "local-model");
+        for iteration in 0..100_u64 {
+            let agent_id = AgentId::new(format!("agent-{iteration}"));
+            let thread_id = ThreadId::new(format!("thread-{iteration}"));
+            runtime.create_agent(&agent_id, &agent_spec(&provider_id))?;
+            runtime.create_thread(&thread_id, &agent_id, "Race", &model_ref)?;
+            let delete_agent = iteration % 2 == 0;
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let start = tokio::spawn({
+                let (runtime, thread_id, barrier) =
+                    (runtime.clone(), thread_id.clone(), Arc::clone(&barrier));
+                async move {
+                    barrier.wait().await;
+                    runtime
+                        .start_turn(&thread_id, TurnId::new("turn"), user_input())
+                        .await
+                }
+            });
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let (runtime, thread_id, barrier) =
+                        (runtime.clone(), thread_id.clone(), Arc::clone(&barrier));
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        (0..20).try_for_each(|_| {
+                            runtime.open_thread(&thread_id, Cursor::ZERO).map(drop)
+                        })
+                    })
+                })
+                .collect();
+            barrier.wait().await;
+            std::thread::sleep(Duration::from_micros(iteration % 25 * 40));
+            assert!(if delete_agent {
+                runtime.delete_agent(&agent_id)?
+            } else {
+                runtime.delete_thread(&thread_id)?
+            });
+            let started = start.await?;
+            assert!(
+                matches!(
+                    started,
+                    Ok(()) | Err(RuntimeError::ThreadNotFound(_) | RuntimeError::AgentNotFound(_))
+                ),
+                "{started:?}"
+            );
+            for open in opens {
+                let opened = open.await?;
+                assert!(
+                    matches!(opened, Ok(()) | Err(RuntimeError::ThreadNotFound(_))),
+                    "{opened:?}"
+                );
+            }
+            assert_zero_thread_rows(&db_path, &thread_id)?;
+            assert!(
+                matches!(
+                    runtime.subscribe_thread(&thread_id),
+                    Err(RuntimeError::ThreadNotFound(_))
+                ),
+                "iteration {iteration}: zombie thread state"
+            );
+            wait_for_no_live_streams(&model).await?;
+        }
+        runtime.shutdown().await?;
+        Ok(())
+    })
+}
 
 async_test!(runtime_secret_rotation_and_delete_updates_metadata, {
     let secrets = Arc::new(MemorySecretStore::new());
