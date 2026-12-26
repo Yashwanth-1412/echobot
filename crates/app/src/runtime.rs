@@ -394,12 +394,13 @@ impl StreamState {
         }
     }
 
-    fn release(&mut self, redactor: &SecretRedactor) -> String {
-        if self.finalized {
+    fn release(&mut self, redactor: &SecretRedactor) -> Result<String, RuntimeError> {
+        let fragment = if self.finalized {
             self.redaction.finish(redactor)
         } else {
             self.redaction.release(redactor)
-        }
+        };
+        fragment.map_err(|error| RuntimeError::Core(error.to_string()))
     }
 
     fn block_delta_payload(
@@ -719,24 +720,29 @@ impl<'a> TurnProcessor<'a> {
             .collect()
     }
 
-    fn release_delta(&mut self, key: &DeltaKey, outgoing: &mut Vec<Outgoing>) {
+    fn release_delta(
+        &mut self,
+        key: &DeltaKey,
+        outgoing: &mut Vec<Outgoing>,
+    ) -> Result<(), RuntimeError> {
         let redactor = self.handle.inner.redactor.as_ref();
         let Some((_, stream)) = self
             .streams
             .iter_mut()
             .find(|(existing, _)| existing == key)
         else {
-            return;
+            return Ok(());
         };
-        let fragment = stream.release(redactor);
+        let fragment = stream.release(redactor)?;
         if fragment.is_empty() {
-            return;
+            return Ok(());
         }
         stream.opened = true;
         outgoing.extend(self.open_lower_blocks(&key.item_id, key.block_index));
         if let Some((_, stream)) = self.streams.iter().find(|(existing, _)| existing == key) {
             outgoing.push(stream.block_delta_payload(redactor, self.turn_id, key, fragment));
         }
+        Ok(())
     }
 
     fn flush(&mut self, force_snapshot: bool) -> Result<(), RuntimeError> {
@@ -747,7 +753,7 @@ impl<'a> TurnProcessor<'a> {
         let mut payloads = Vec::new();
         for entry in std::mem::take(&mut self.pending) {
             match entry {
-                PendingEvent::Delta(key) => self.release_delta(&key, &mut payloads),
+                PendingEvent::Delta(key) => self.release_delta(&key, &mut payloads)?,
                 PendingEvent::Payload(payload) => {
                     if let EventPayload::BlockDelta {
                         item_id,

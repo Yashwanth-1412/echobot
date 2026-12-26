@@ -26,6 +26,10 @@ const MIN_TOKEN_BYTES: usize = 8;
 /// lookbehind needs, and enough to hide the rest of a secret registered after
 /// part of it was released.
 const HISTORY_BYTES: usize = 256;
+/// Largest unresolved span retained before failing closed instead of buffering
+/// without bound. Must exceed the escaped form of a maximum-size registered
+/// secret.
+const MAX_HELD_BYTES: usize = 32 * 1024;
 
 /// Credential field names as `(head, tail)`, matched ignoring case with an
 /// optional `_` or `-` between the two.
@@ -234,10 +238,28 @@ impl SecretRedactor {
     }
 }
 
+/// Error returned by [`RedactionStream`] when input cannot be settled within
+/// its bounded holdback window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactionError {
+    /// An unresolved credential-shaped span exceeded the holdback bound.
+    HoldbackLimitExceeded,
+}
+
+impl fmt::Display for RedactionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HoldbackLimitExceeded => f.write_str("redaction holdback limit exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for RedactionError {}
+
 /// Redacts text arriving in fragments, releasing only what no later fragment
 /// can change, so the concatenated releases equal [`SecretRedactor::redact`] of
 /// the concatenated fragments. Only unsettled text and a bounded history are
-/// retained.
+/// retained; unresolved holdback past the bound fails closed.
 #[derive(Default)]
 pub struct RedactionStream {
     /// Released history followed by the text still needed to find matches.
@@ -263,14 +285,22 @@ impl RedactionStream {
     }
 
     /// Returns the redacted text that has settled since the last release.
-    #[must_use]
-    pub fn release(&mut self, redactor: &SecretRedactor) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedactionError::HoldbackLimitExceeded`] when an unresolved
+    /// span cannot be bounded safely.
+    pub fn release(&mut self, redactor: &SecretRedactor) -> Result<String, RedactionError> {
         self.advance(redactor, false)
     }
 
     /// Returns all held text, redacted, for when the stream ends.
-    #[must_use]
-    pub fn finish(&mut self, redactor: &SecretRedactor) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedactionError::HoldbackLimitExceeded`] when an unresolved
+    /// span could not be bounded safely.
+    pub fn finish(&mut self, redactor: &SecretRedactor) -> Result<String, RedactionError> {
         self.advance(redactor, true)
     }
 
@@ -280,7 +310,11 @@ impl RedactionStream {
         self.buffer.len()
     }
 
-    fn advance(&mut self, redactor: &SecretRedactor, ended: bool) -> String {
+    fn advance(
+        &mut self,
+        redactor: &SecretRedactor,
+        ended: bool,
+    ) -> Result<String, RedactionError> {
         let findings = redactor.scan(self.buffer.as_bytes(), self.scan_from);
         let mut to = if ended {
             self.buffer.len()
@@ -290,10 +324,13 @@ impl RedactionStream {
         while !self.buffer.is_char_boundary(to) {
             to -= 1;
         }
+        if !ended && self.buffer.len().saturating_sub(to) > MAX_HELD_BYTES {
+            return Err(RedactionError::HoldbackLimitExceeded);
+        }
         let output = self.render(&findings.spans, to);
         let limit = findings.open.min(self.released);
         self.compact(&findings, limit);
-        output
+        Ok(output)
     }
 
     /// Redacts `released..to` from spans found on the whole buffer, so output

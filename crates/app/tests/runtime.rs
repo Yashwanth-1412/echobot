@@ -1776,6 +1776,64 @@ fn runtime_delete_racing_start_and_open_leaves_nothing_behind() -> TestResult {
     })
 }
 
+async_test!(runtime_holdback_limit_fails_closed_without_leaking, {
+    let temp = TempDir::new("holdback-limit")?;
+    let db_path = temp.db_path();
+    let fake = Arc::new(FakeChatModel::new());
+    let runtime = RuntimeHandle::new(
+        Store::open(&db_path)?,
+        Arc::new(MemorySecretStore::new()),
+        fake.clone(),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+    );
+    let (provider_id, agent_id) = seed_local_agent(&runtime)?;
+    let thread_id = ThreadId::new("thread-holdback");
+    let model = ModelRef::new(provider_id, "local-model");
+    runtime.create_thread(&thread_id, &agent_id, "Limit", &model)?;
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+    let turn_id = TurnId::new("turn-holdback");
+    let item_id = ItemId::new("turn-holdback:message");
+    let token = "Zq".repeat(20 * 1024);
+    fake.push_script(vec![
+        item_started(&turn_id, &item_id),
+        text_delta(&turn_id, &item_id, "Bearer "),
+        text_delta(&turn_id, &item_id, &token),
+        Step::WaitForCancel,
+    ]);
+    runtime
+        .start_turn(&thread_id, turn_id.clone(), user_input())
+        .await?;
+    let events =
+        collect_turn_until_completed(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+    assert_contiguous_sequence(&events)?;
+    let terminal = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::TurnCompleted { status, .. } => Some(*status),
+            _ => None,
+        })
+        .ok_or_else(|| fail("missing terminal event"))?;
+    assert_eq!(terminal, TurnTerminalStatus::Failed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::Error { .. }))
+    );
+    assert_no_secret_in_events(&events, &[&token[..64], "ZqZqZqZq"])?;
+    let export = serde_json::to_string(&runtime.export_thread(&thread_id)?)?;
+    assert!(!export.contains("ZqZqZqZq"));
+    assert_bytes_absent(&db_path, &token[..64])?;
+    assert_eq!(
+        block_text(&item_blocks(&runtime, &thread_id, &item_id)?),
+        "Bearer [REDACTED]"
+    );
+    let resume = runtime.resume_thread(&thread_id, Cursor::ZERO)?;
+    let session = resume.snapshot.replay_into_session(&resume.events)?;
+    assert_eq!(session.active_turn, None);
+    runtime.shutdown().await?;
+    Ok(())
+});
+
 async_test!(runtime_secret_rotation_and_delete_updates_metadata, {
     let secrets = Arc::new(MemorySecretStore::new());
     let fake = Arc::new(FakeChatModel::new());
