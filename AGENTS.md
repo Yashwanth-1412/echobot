@@ -15,6 +15,16 @@
 - Put all I/O, networking, filesystem access, async runtimes, and CLI/process wiring in `app`.
 - Put formal verification harnesses in `crates/core/src/proofs.rs` behind `#[cfg(kani)]`.
 
+## When to Use Which Skill
+
+| Task | Skill |
+| --- | --- |
+| Scope a feature or spec before coding | `grill-with-docs`, `to-spec` |
+| `crates/core` invariants, state machines, or formal checks | `statechart`, `create-formal-verification-skill` |
+| Single-crate bug fix or narrow slice with a cheap test path | `tdd` |
+| `crates/ui` screens, components, layout, or design review | `gpui-kit-design-guides` |
+| Clean-context PR review or moving repeated corrections into lints/tests | `interrogate`, `no-prose` |
+
 ## Rules & Lints
 
 Defined in `Cargo.toml` (`[workspace.lints]`, inherited via `[lints] workspace = true`) and `clippy.toml`:
