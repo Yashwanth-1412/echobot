@@ -1,5 +1,9 @@
 # Rust build artifacts
-/backend/target/
+/target/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
 
 # OS & editor files
 .DS_Store

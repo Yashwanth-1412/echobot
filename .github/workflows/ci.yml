@@ -20,9 +20,6 @@ permissions:
 jobs:
   check-fast:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
     steps:
       - uses: actions/checkout@v4
 
@@ -32,12 +29,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "backend"
+          workspaces: "."
 
       - uses: taiki-e/install-action@cargo-deny
 
+      - name: Install and cache Linux system dependencies
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1-mesa-dev
+          version: 1.0
+
       - name: Check for non-doc comments
-        working-directory: .
         run: python3 scripts/check-comments.py
 
       - name: Check formatting
