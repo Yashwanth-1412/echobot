@@ -1,0 +1,31 @@
+---
+title: "echobot OpenAI-compatible SSE Reducer Lifecycle"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Streaming
+    lg1: Terminal
+  }
+  class lg0 teal
+  class lg1 purple
+  s0: Streaming (empty)
+  s1: Streaming (items open)
+  s2: Finish reason recorded
+  s3: Failed
+  s4: Completed
+  s5: Interrupted
+  [*] --> s0
+  s0 --> s1: an item opens
+  s0 --> s2: a finish reason is recorded
+  s0 --> s3: stream ends without a finish reason or provider error, malformed frame, or limit exceeded
+  s1 --> s2: a finish reason is recorded
+  s1 --> s3: stream ends without a finish reason or provider error, malformed frame, or limit exceeded
+  s2 --> s3: stream ends [error finish reason] or provider error, malformed frame, or limit exceeded
+  s2 --> s5: stream ends [interrupted or cancelled finish reason]
+  s2 --> s4: stream ends [normal finish reason]
+  class s0 teal
+  class s1 teal
+  class s2 teal
+  class s3 purple
+  class s4 purple
+  class s5 purple

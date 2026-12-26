@@ -1,8 +1,13 @@
-# Formal Protocol Statechart
+# Formal Protocol Statecharts
 
-TLA+ model and rendered Mermaid statechart for the canonical `Session` / `Turn` / `Item` / `Approval` lifecycle implemented in `crates/core/src/protocol.rs` and `crates/core/src/seq.rs`.
+TLA+ models and rendered Mermaid statecharts for the deterministic core state machines:
 
-## Reproduce with TLC (`statechart`)
+- `Protocol.tla` — the canonical `Session` / `Turn` / `Item` / `Approval` lifecycle implemented in `crates/core/src/protocol.rs` and `crates/core/src/seq.rs`.
+- `OpenAiSse.tla` — the OpenAI-compatible SSE reducer lifecycle implemented in `crates/core/src/reducers/openai_sse.rs`.
+
+## Protocol lifecycle
+
+### Reproduce with TLC (`statechart`)
 
 ```sh
 .agents/skills/statechart/scripts/statechart \
@@ -16,7 +21,7 @@ Latest verified run: **425 states, 1,594 steps** — all 8 invariants hold (`Ses
 
 *View notes:* `SteerTurn`, `TakeSnapshot`, `DuplicateEvent`, and `Done` are hidden by `docs/formal/view.mjs` because they stay within the same chart state.
 
-## Rendered Statechart
+### Rendered Statechart
 
 ```mermaid
 ---
@@ -77,4 +82,58 @@ stateDiagram-v2
   class s6 blue
   class s7 blue
   class s8 orange
+```
+
+## OpenAI-compatible SSE reducer lifecycle
+
+### Reproduce with TLC (`statechart`)
+
+```sh
+.agents/skills/statechart/scripts/statechart \
+  docs/formal/OpenAiSse.tla \
+  --config docs/formal/OpenAiSse.cfg \
+  --view docs/formal/OpenAiSse.view.mjs \
+  --out /tmp/echobot-openai-sse-statechart
+```
+
+Latest verified run: **228 states, 1,008 steps** with `MaxToolCalls = 1` — all 9 invariants hold (`PhaseOutcomeCoherent`, `AllItemsOpenWhileStreaming`, `ItemsResolvedAtTermination`, `ItemIdsUnique`, `ToolCallsWithinBound`, `FailedTurnHasError`, `InvalidToolFailsItem`, `InvalidToolReportsError`, `NoDeadlock`).
+
+*Model notes:* the model tracks item opens (thinking, message, refusal-opened message, tool calls), finish-reason recording, extra-choice reporting, provider failures, resource-limit failures, stream termination, and terminal item/turn status coherence. Repeated deltas on an already-open item are abstracted as no-ops; chunk/line/frame/output limits are represented by nondeterministic `LimitExceeded`; parser details, usage reconciliation, and stop-reason raw strings are omitted.
+
+*View notes:* `ReportExtraChoice` and `IdleAfterTermination` are hidden by `docs/formal/OpenAiSse.view.mjs` because they stay within the same chart state.
+
+### Rendered Statechart
+
+```mermaid
+---
+title: "echobot OpenAI-compatible SSE Reducer Lifecycle"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Streaming
+    lg1: Terminal
+  }
+  class lg0 teal
+  class lg1 purple
+  s0: Streaming (empty)
+  s1: Streaming (items open)
+  s2: Finish reason recorded
+  s3: Failed
+  s4: Completed
+  s5: Interrupted
+  [*] --> s0
+  s0 --> s1: an item opens
+  s0 --> s2: a finish reason is recorded
+  s0 --> s3: stream ends without a finish reason or provider error, malformed frame, or limit exceeded
+  s1 --> s2: a finish reason is recorded
+  s1 --> s3: stream ends without a finish reason or provider error, malformed frame, or limit exceeded
+  s2 --> s3: stream ends [error finish reason] or provider error, malformed frame, or limit exceeded
+  s2 --> s5: stream ends [interrupted or cancelled finish reason]
+  s2 --> s4: stream ends [normal finish reason]
+  class s0 teal
+  class s1 teal
+  class s2 teal
+  class s3 purple
+  class s4 purple
+  class s5 purple
 ```

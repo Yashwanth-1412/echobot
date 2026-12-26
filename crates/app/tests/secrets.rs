@@ -1,3 +1,4 @@
+use app::secrets::redactor::{RedactionError, RedactionStream};
 use app::secrets::{
     CompositeSecretStore, EncryptedVault, KeyringBackend, KeyringFailure, KeyringSecretStore,
     KeyringTimeouts, MemorySecretStore, SecretBackendKind, SecretError, SecretKey, SecretRedactor,
@@ -934,6 +935,220 @@ fn redactor_handles_multibyte_and_invalid_utf8() {
     assert_eq!(redactor.redact_bytes(partial), partial);
 }
 
+fn streaming_redactor() -> SecretRedactor {
+    let redactor = SecretRedactor::new();
+    for value in [
+        "SecretKeyValue_9876543210",
+        "pässwörd-🔑-secret",
+        "abc;def",
+        "ar abc",
+        "REDACT",
+    ] {
+        assert!(redactor.register(&secret(value)));
+    }
+    redactor
+}
+
+/// Every release must already be part of the whole-message redaction, and the
+/// releases must add up to it.
+fn assert_streams_like_redact(redactor: &SecretRedactor, fragments: &[&str]) -> TestResult {
+    let expected = redactor.redact(&fragments.concat());
+    let mut stream = RedactionStream::default();
+    let mut output = String::new();
+    for fragment in fragments {
+        stream.push(fragment);
+        output.push_str(&stream.release(redactor)?);
+        assert!(
+            expected.starts_with(&output),
+            "released text changed later: {fragments:?} {output:?} {expected:?}"
+        );
+    }
+    output.push_str(&stream.finish(redactor)?);
+    assert_eq!(output, expected, "{fragments:?}");
+    Ok(())
+}
+
+#[test]
+fn redaction_stream_matches_whole_message_redaction_at_every_split() -> TestResult {
+    let redactor = streaming_redactor();
+    for input in [
+        "_Bearer abcdefgh ok, the bearer of news",
+        "_sk-projABCDefgh1234 risk-assessment-report",
+        "_ghp_0123456789abcdef,AIzaSyD012345678.",
+        "Authorization: Basic dXNlcjpwYXNz\nAccept: json",
+        "x_authorization: Digest a=1, b=2\nnext",
+        r#"{"authToken":"tok-1","api_key": null}"#,
+        r#"log {\"authToken\":\"abc-xyz\"} end"#,
+        r#"Config { api_key: Some("hunter22") } None"#,
+        "OPENAI_API_KEY=plain123 apikey=>'q w' secret:nul",
+        "password:\\n\"next\" passwd password =\n x",
+        "j=eyJhbGciOiJ9.eyJzdWIiOiIxIn0.c2lnbmF0 done",
+        "\u{1b}[1;32msk-abcdefgh123\u{1b}[0m%3Dsk-abcdefgh",
+        r"\u003dsk-abcdefgh12345 \nBearer abcdefgh",
+        "ключ Bearer abcdefghé 🔑 pässwörd-🔑-secret!",
+        "SecretKey SecretKeyValue_9876543210 SecretKe",
+        "password=abc;def x password=abc;de bear abc",
+        "[REDACTED] password=[REDACTED]z [REDA REDACT",
+    ] {
+        let mut boundaries: Vec<usize> = input.char_indices().map(|(at, _)| at).collect();
+        boundaries.push(input.len());
+        for (index, &first) in boundaries.iter().enumerate() {
+            for &second in &boundaries[index..] {
+                let fragments = [&input[..first], &input[first..second], &input[second..]];
+                assert_streams_like_redact(&redactor, &fragments)?;
+            }
+        }
+        let chars: Vec<&str> = boundaries
+            .windows(2)
+            .map(|pair| &input[pair[0]..pair[1]])
+            .collect();
+        assert_streams_like_redact(&redactor, &chars)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn redaction_stream_matches_whole_message_redaction_on_random_fragments() -> TestResult {
+    const PIECES: [&str; 68] = [
+        "Bearer",
+        "bearer ",
+        " ",
+        "\t",
+        "\n",
+        "\\n",
+        "\\",
+        "\\\"",
+        "\"",
+        "'",
+        ":",
+        "=",
+        ">",
+        "_",
+        "-",
+        ".",
+        ",",
+        ";",
+        "}",
+        "]",
+        "[",
+        "password",
+        "api",
+        "_key",
+        "Key",
+        "token",
+        "auth",
+        "orization",
+        "secret",
+        "id",
+        "sk-",
+        "s",
+        "ghp_",
+        "eyJ",
+        "abcdefgh",
+        "0123",
+        "x",
+        "Basic ",
+        "Some(",
+        "null",
+        "nu",
+        "ll",
+        "None",
+        "[REDACTED]",
+        "[RED",
+        "ACT",
+        "é",
+        "🔑",
+        "ключ",
+        "%3D",
+        "\\u003d",
+        "\u{1b}[1;3",
+        "2m",
+        "SecretKey",
+        "Value_9876543210",
+        "pässwörd-",
+        "🔑-secret",
+        "abc;",
+        "def",
+        "ar ab",
+        "c",
+        "AIza",
+        "eyJhbGciOiJ9",
+        ".eyJzdWIi",
+        "sk-abcd",
+        "Bearer abcd",
+        "\":\"",
+        "Authorization: ",
+    ];
+    let redactor = streaming_redactor();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap_or_default()
+    };
+    for (rounds, max_pieces) in [(30_000, 14), (300, 200)] {
+        for _ in 0..rounds {
+            let input: String = (0..=random(max_pieces))
+                .map(|_| PIECES[random(PIECES.len())])
+                .collect();
+            let mut fragments = Vec::new();
+            let mut rest = input.as_str();
+            while !rest.is_empty() {
+                let mut end = (1 + random(9)).min(rest.len());
+                while !rest.is_char_boundary(end) {
+                    end += 1;
+                }
+                let (fragment, tail) = rest.split_at(end);
+                fragments.push(fragment);
+                rest = tail;
+            }
+            assert_streams_like_redact(&redactor, &fragments)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn redaction_stream_retains_a_bounded_tail_of_long_streams() -> TestResult {
+    let redactor = streaming_redactor();
+    let chunks = [
+        "the quick brown fox checks its token budget; see sk-1 and the risk docs. ",
+        "aGVsbG8gd29ybGQ0123456789",
+        "流式输出的中文内容没有空格",
+        "password=hunter22 and SecretKeyValue_9876543210\n",
+    ];
+    let mut stream = RedactionStream::default();
+    let mut input = String::new();
+    let mut output = String::new();
+    let mut peak = 0;
+    for chunk in chunks.iter().cycle().take(4_000) {
+        input.push_str(chunk);
+        stream.push(chunk);
+        output.push_str(&stream.release(&redactor)?);
+        peak = peak.max(stream.buffered_len());
+    }
+    output.push_str(&stream.finish(&redactor)?);
+    assert_eq!(output, redactor.redact(&input));
+    assert!(peak < 512, "buffer grew to {peak} of {} bytes", input.len());
+    Ok(())
+}
+
+#[test]
+fn redaction_stream_hides_the_rest_of_a_secret_registered_mid_stream() -> TestResult {
+    let redactor = SecretRedactor::new();
+    let mut stream = RedactionStream::default();
+    stream.push(&"filler text. ".repeat(100));
+    let mut output = stream.release(&redactor)?;
+    stream.push("key zq9-live-");
+    output.push_str(&stream.release(&redactor)?);
+    assert!(redactor.register(&secret("zq9-live-token-77")));
+    stream.push("token-77 done");
+    output.push_str(&stream.finish(&redactor)?);
+    assert!(output.ends_with("key zq9-live-[REDACTED] done"), "{output}");
+    Ok(())
+}
+
 #[test]
 fn redactor_stays_linear_on_large_repetitive_input() {
     let redactor = SecretRedactor::new();
@@ -950,4 +1165,40 @@ fn redactor_stays_linear_on_large_repetitive_input() {
         assert_eq!(redactor.redact(&input), input, "{noise}");
     }
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn redaction_stream_fails_closed_past_holdback_limit() -> TestResult {
+    let redactor = SecretRedactor::new();
+    let chunk = "abcdefgh".repeat(128);
+    for prefix in ["Bearer ", "password=\"", "password=", "sk-", "key eyJ"] {
+        let mut stream = RedactionStream::default();
+        stream.push(prefix);
+        let mut failure = None;
+        for _ in 0..64 {
+            stream.push(&chunk);
+            match stream.release(&redactor) {
+                Ok(_) => assert!(
+                    stream.buffered_len() <= 33 * 1024,
+                    "{prefix} buffered {}",
+                    stream.buffered_len()
+                ),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            failure,
+            Some(RedactionError::HoldbackLimitExceeded),
+            "{prefix} never bounded"
+        );
+    }
+    let mut within = RedactionStream::default();
+    within.push("password=");
+    within.push(&"a".repeat(1024));
+    assert_eq!(within.release(&redactor)?, "");
+    assert_eq!(within.finish(&redactor)?, "password=[REDACTED]");
+    Ok(())
 }
