@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use app::store::{AgentSpec, BatchAppendResult, Store, StoreError, StoredProvider};
+use app::store::{AgentSpec, BatchAppendResult, NativeSession, Store, StoreError, StoredProvider};
 use core::protocol::{
     AgentId, Block, BlockDelta, Capabilities, Cursor, Event, EventId, EventPayload, ItemId,
     ItemKind, ItemTerminalStatus, ModelRef, ProviderInstance, ProviderInstanceId, ProviderKind,
@@ -962,6 +962,43 @@ fn unix_permissions_and_symlink_database_paths_are_enforced() -> TestResult {
 }
 
 #[test]
+fn native_sessions_migrate_from_v1_and_cascade_with_threads_and_providers() -> TestResult {
+    let temp = TempDir::new("native-sessions")?;
+    let path = temp.db_path();
+    let (thread_id, provider_id) = {
+        let mut store = Store::open(&path)?;
+        let (_agent, thread_id, model) = seed_thread(&mut store, "native")?;
+        (thread_id, model.provider)
+    };
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("DROP TABLE native_sessions; PRAGMA user_version = 1;")?;
+    }
+
+    let mut store = Store::open(&path)?;
+    assert!(store.get_thread(&thread_id)?.is_some());
+    assert_eq!(store.native_session(&thread_id, &provider_id)?, None);
+    let session = |id: &str| NativeSession {
+        session_id: id.to_owned(),
+        workspace_root: "/workspace/native".to_owned(),
+    };
+    store.set_native_session(&thread_id, &provider_id, &session("ses_first"))?;
+    store.set_native_session(&thread_id, &provider_id, &session("ses_second"))?;
+    assert_eq!(
+        store.native_session(&thread_id, &provider_id)?,
+        Some(session("ses_second"))
+    );
+    assert!(store.delete_provider(&provider_id)?);
+    assert_eq!(store.native_session(&thread_id, &provider_id)?, None);
+
+    let (_agent, second_thread, model) = seed_thread(&mut store, "native-second")?;
+    store.set_native_session(&second_thread, &model.provider, &session("ses_third"))?;
+    assert!(store.delete_thread(&second_thread)?);
+    assert_eq!(store.native_session(&second_thread, &model.provider)?, None);
+    Ok(())
+}
+
+#[test]
 fn schema_uses_migrations_and_contains_no_secret_columns() -> TestResult {
     let temp = TempDir::new("schema")?;
     let path = temp.db_path();
@@ -971,7 +1008,7 @@ fn schema_uses_migrations_and_contains_no_secret_columns() -> TestResult {
     }
     let conn = rusqlite::Connection::open(&path)?;
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, 2);
     let names: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master
@@ -984,6 +1021,7 @@ fn schema_uses_migrations_and_contains_no_secret_columns() -> TestResult {
     let expected = [
         "agents",
         "items",
+        "native_sessions",
         "provider_instances",
         "thread_events",
         "thread_snapshots",

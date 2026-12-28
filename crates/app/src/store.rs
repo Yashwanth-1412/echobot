@@ -22,7 +22,22 @@ use core::protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+const MIGRATIONS: [(i64, &str); 2] = [(1, SCHEMA_V1_SQL), (2, SCHEMA_V2_SQL)];
+
+const SCHEMA_V2_SQL: &str = "
+CREATE TABLE native_sessions (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    provider_id TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    workspace_root TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, provider_id)
+) STRICT;
+
+CREATE INDEX idx_native_sessions_provider_id ON native_sessions(provider_id);
+";
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE provider_instances (
@@ -383,6 +398,15 @@ pub struct ThreadRecord {
     pub created_at_ms: i64,
     /// Last update timestamp in milliseconds since the Unix epoch.
     pub updated_at_ms: i64,
+}
+
+/// A harness-owned session bound to one thread and provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSession {
+    /// Session identifier assigned by the harness.
+    pub session_id: String,
+    /// Workspace root the session was created for.
+    pub workspace_root: String,
 }
 
 /// Counts returned by a batched event append transaction.
@@ -755,6 +779,56 @@ impl Store {
         Ok(deleted > 0)
     }
 
+    /// Returns the native harness session bound to a thread on a provider.
+    pub fn native_session(
+        &self,
+        thread_id: &ThreadId,
+        provider_id: &ProviderInstanceId,
+    ) -> Result<Option<NativeSession>, StoreError> {
+        let session = self
+            .conn
+            .query_row(
+                "SELECT session_id, workspace_root FROM native_sessions
+                 WHERE thread_id = ?1 AND provider_id = ?2",
+                params![thread_id.as_str(), provider_id.as_str()],
+                |row| {
+                    Ok(NativeSession {
+                        session_id: row.get(0)?,
+                        workspace_root: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(session)
+    }
+
+    /// Binds a native harness session to a thread on a provider, replacing any
+    /// previous binding. Deleting the thread or provider removes it.
+    pub fn set_native_session(
+        &mut self,
+        thread_id: &ThreadId,
+        provider_id: &ProviderInstanceId,
+        session: &NativeSession,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO native_sessions (
+                thread_id, provider_id, session_id, workspace_root, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id, provider_id) DO UPDATE SET
+                 session_id = excluded.session_id,
+                 workspace_root = excluded.workspace_root,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                thread_id.as_str(),
+                provider_id.as_str(),
+                session.session_id,
+                session.workspace_root,
+                now_ms()?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Persists a batch of events and an optional snapshot in one transaction.
     ///
     /// New events must carry strictly contiguous sequence numbers beginning at
@@ -1039,6 +1113,7 @@ impl Store {
         let provider = load_provider(&self.conn, provider_id)?;
         Ok(match provider.map(|stored| stored.instance.kind) {
             Some(ProviderKind::CodexAppServer) => Capabilities::harness_default(),
+            Some(ProviderKind::OpenCode) => Capabilities::opencode_default(),
             Some(ProviderKind::OpenAiCompatible) | None => Capabilities::chat_model_default(),
         })
     }
@@ -1107,11 +1182,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
-    if version < 1 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA_V1_SQL)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
+    for (target, sql) in MIGRATIONS {
+        if version < target {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", target)?;
+            tx.commit()?;
+        }
     }
     Ok(())
 }
@@ -1252,6 +1329,7 @@ fn provider_kind_to_db(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::OpenAiCompatible => "open_ai_compatible",
         ProviderKind::CodexAppServer => "codex_app_server",
+        ProviderKind::OpenCode => "open_code",
     }
 }
 
@@ -1259,6 +1337,7 @@ fn provider_kind_from_db(raw: &str) -> Result<ProviderKind, StoreError> {
     match raw {
         "open_ai_compatible" => Ok(ProviderKind::OpenAiCompatible),
         "codex_app_server" => Ok(ProviderKind::CodexAppServer),
+        "open_code" => Ok(ProviderKind::OpenCode),
         other => Err(StoreError::CorruptData(format!(
             "unknown provider kind: {other}"
         ))),

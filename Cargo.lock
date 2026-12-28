@@ -352,6 +352,7 @@ dependencies = [
  "keyring",
  "reqwest",
  "rusqlite",
+ "rustix",
  "secret-service",
  "serde",
  "serde_json",

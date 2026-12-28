@@ -1,0 +1,5 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:message-0","provider_item_id":"msg_a1","kind":"assistant_message"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message-0","block_index":0,"delta":{"type":"text_delta","text":"The project "}}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:message-0","provider_item_id":"msg_a1","kind":"assistant_message","status":"failed","blocks":[{"type":"text","text":"The project "}]}
+{"event":"error","turn_id":"turn-1","error":{"code":"invalid_input","reason":"OpenCode execution failed (provider.auth, HTTP 401): Invalid API key"}}
+{"event":"turn_completed","turn_id":"turn-1","status":"failed","stop_reason":{"kind":"error","source":"provider","raw":"provider.auth"},"usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":0},"usage_mode":"cumulative"}

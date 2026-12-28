@@ -344,7 +344,10 @@ impl WorkspaceView {
                     " · Slice 4"
                 } else if missing_key {
                     " · Key required"
-                } else if provider.instance.kind == ProviderKind::CodexAppServer {
+                } else if matches!(
+                    provider.instance.kind,
+                    ProviderKind::CodexAppServer | ProviderKind::OpenCode
+                ) {
                     " · Harness"
                 } else if is_local {
                     " · Local"
@@ -1907,6 +1910,9 @@ fn default_models_for_provider(
     match provider.instance.kind {
         ProviderKind::CodexAppServer => {
             models.push("o4-mini".to_owned());
+        }
+        ProviderKind::OpenCode => {
+            models.push("opencode/big-pickle".to_owned());
         }
         ProviderKind::OpenAiCompatible => {
             if provider

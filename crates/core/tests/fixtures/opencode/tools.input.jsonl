@@ -1,0 +1,19 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Run the tests"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"session.tool.input.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","name":"shell"}}
+{"id":"evt_04","type":"session.tool.input.delta","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","delta":"{\"command\": "}}
+{"id":"evt_05","type":"session.tool.input.delta","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","delta":"\"ls crates\"}"}}
+{"id":"evt_06","type":"session.tool.input.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","text":"{\"command\": \"ls crates\"}"}}
+{"id":"evt_07","type":"session.tool.called","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","input":{"command":"ls crates"},"executed":false}}
+{"id":"evt_08","type":"session.tool.progress","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","metadata":{"shellID":"sh_1"}}}
+{"id":"evt_09","type":"session.tool.success","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"shell_0","content":[{"type":"text","text":"app\ncore\nui"},{"type":"file","uri":"data:image/png;base64,iVBORw0KGgo=","mime":"image/png","name":"layout.png"}],"executed":false}}
+{"id":"evt_10","type":"session.step.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","finish":"tool-calls","rawFinish":"tool_calls","cost":0,"tokens":{"input":50,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}
+{"id":"evt_11","type":"session.tool.input.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a2","id":"shell_0","name":"shell"}}
+{"id":"evt_12","type":"session.tool.input.delta","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a2","id":"shell_0","delta":"{\"command\":\"cargo test\"}"}}
+{"id":"evt_13","type":"session.tool.called","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a2","id":"shell_0","input":{"command":"cargo test"},"executed":false}}
+{"id":"evt_14","type":"session.tool.failed","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a2","id":"shell_0","error":{"type":"tool.execution","message":"command exited with status 101"},"content":[{"type":"text","text":"1 test failed"}],"executed":false}}
+{"id":"evt_15","type":"session.step.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a2","finish":"tool-calls","cost":0,"tokens":{"input":8,"output":6,"reasoning":0,"cache":{"read":50,"write":0}}}}
+{"id":"evt_16","type":"session.text.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a3","ordinal":0,"text":"One test fails."}}
+{"id":"evt_17","type":"session.step.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a3","finish":"length","rawFinish":"max_tokens","cost":0,"tokens":{"input":9,"output":4,"reasoning":0,"cache":{"read":58,"write":0}}}}
+{"id":"evt_18","type":"session.execution.succeeded","data":{"sessionID":"ses_fixture"}}

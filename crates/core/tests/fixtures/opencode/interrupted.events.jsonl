@@ -1,0 +1,12 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:message-0","provider_item_id":"msg_a1","kind":"assistant_message"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message-0","block_index":0,"delta":{"type":"text_delta","text":"Tailing the"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_1","kind":"tool_call"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:tool-1","block_index":0,"delta":{"type":"tool_arguments_delta","tool_call_id":"turn-1:call-1","name":"shell","sandbox_owner":"harness","json_fragment":"{\"comm"}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:tool-2","provider_item_id":"call_2","kind":"tool_call"}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-2","provider_item_id":"call_2","kind":"tool_call","status":"completed","blocks":[{"type":"tool_use","tool_call_id":"turn-1:call-2","name":"shell","arguments_json":"{\"command\":\"tail -f app.log\"}","arguments_complete":true,"sandbox_owner":"harness"}]}
+{"event":"approval_requested","turn_id":"turn-1","item_id":"turn-1:approval-3","tool_call_id":"turn-1:call-2","tool_name":"shell","arguments_json":"{\"command\":\"tail -f app.log\",\"permission\":\"shell\",\"resources\":[\"tail -f app.log\"]}","sandbox_owner":"harness"}
+{"event":"usage_updated","turn_id":"turn-1","usage":{"input_tokens":33,"output_tokens":7,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":40},"mode":"delta"}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:message-0","provider_item_id":"msg_a1","kind":"assistant_message","status":"interrupted","blocks":[{"type":"text","text":"Tailing the"}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:tool-1","provider_item_id":"call_1","kind":"tool_call","status":"interrupted","blocks":[{"type":"tool_use","tool_call_id":"turn-1:call-1","name":"shell","arguments_json":"{\"comm","arguments_complete":false,"sandbox_owner":"harness"}]}
+{"event":"approval_resolved","turn_id":"turn-1","item_id":"turn-1:approval-3","tool_call_id":"turn-1:call-2","decision":"cancel"}
+{"event":"turn_completed","turn_id":"turn-1","status":"interrupted","stop_reason":{"kind":"interrupted","source":"local","raw":"user"},"usage":{"input_tokens":33,"output_tokens":7,"cached_input_tokens":0,"reasoning_tokens":0,"total_tokens":40},"usage_mode":"cumulative"}

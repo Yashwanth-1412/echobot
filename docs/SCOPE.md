@@ -24,9 +24,9 @@ These decisions resolve the open questions from the research brief and align wit
 | **Direct OpenAI-Compat API** | OpenAI, OpenRouter, Ollama, LM Studio | HTTPS + SSE | OS keyring / encrypted vault (or local none) | `echobot`-hosted sandboxed tools | **v0.1 (`ChatModel`)** |
 | **Official Harness CLI (NDJSON)** | Claude Code (`claude -p --output-format stream-json`) | NDJSON over stdio + MCP permission hook | Official CLI login (ToS-sensitive) | Native tools + MCP hook | **Spike 2 → v0.2** |
 | **Agent Client Protocol (ACP)** | Zed, Gemini CLI, Goose, Copilot ACP | JSON-RPC 2.0 over stdio (`session/prompt`, `session/request_permission`) | Provider-owned CLI login | Client-provided `fs/*` + `terminal/*` or native | **v0.2** (primary multi-engine expansion) |
-| **Third-Party Agent Servers** | OpenCode HTTP/SSE server | HTTP + SSE | Server-owned | Server-owned | **v0.2+** |
+| **Third-Party Agent Servers** | OpenCode HTTP/SSE server | HTTP + SSE | Server-owned | Server-owned | **v0.1 (`AgentRuntime`)** |
 
-- **Decision:** v0.1 ships **Codex `app-server`** (`AgentRuntime`) and **OpenAI-compatible direct APIs** (`ChatModel`) only. Reducers in `crates/core` cover only those two wire protocols until new adapters land.
+- **Decision:** v0.1 ships **Codex `app-server`** (`AgentRuntime`), **OpenAI-compatible direct APIs** (`ChatModel`), and **OpenCode 2 HTTP/SSE** (`AgentRuntime`). Reducers in `crates/core` cover those wire protocols until new adapters land.
 - **Why:** Shipping two distinct adapter classes proves the canonical protocol abstraction without building speculative reducers (ACP/OpenCode) or blocking v0.1 on Anthropic's third-party CLI ToS check.
 
 ### ADR-03: Host Harness Sandbox Ownership — Honest Split + Capability Gating
@@ -81,7 +81,7 @@ Use these canonical terms consistently across `crates/core`, `crates/app`, `crat
 ### Explicit v0.1 Scope
 1. **Two adapter classes + model picker:**
    - `ChatModel`: OpenAI-compatible direct APIs (OpenAI, OpenRouter, Ollama, LM Studio) with streaming SSE + `echobot` agentic tool loop.
-   - `AgentRuntime`: OpenAI Codex `app-server` via official local CLI login (1 profile dir per harness, status-only read; never copies, refreshes, or pools tokens).
+   - `AgentRuntime`: OpenAI Codex `app-server` via official local CLI login (1 profile dir per harness, status-only read; never copies, refreshes, or pools tokens), and OpenCode 2 over its authenticated loopback/external HTTP+SSE API with supervised native approvals.
    - Capability-gated UI controls (never emulated).
 2. **Cross-platform credential vault:**
    - API keys stored in native OS keyring (Linux Secret Service, macOS Keychain, Windows Credential Manager) with passphrase-derived Argon2id + AEAD encrypted file fallback on headless/minimal Linux.

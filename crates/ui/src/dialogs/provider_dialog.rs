@@ -30,12 +30,13 @@ use crate::bridge::{UiBridge, slugify_provider_id};
 /// Callback invoked after provider or credential changes persist.
 pub type ProviderChangedCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Retained dialog view managing OpenAI-compatible providers, local endpoints,
-/// masked API keys, and encrypted local vault unlock/creation.
+/// Retained dialog view managing OpenAI-compatible and OpenCode providers,
+/// local endpoints, masked credentials, and encrypted local vault access.
 pub struct ProviderDialogView {
     bridge: UiBridge,
     providers: Vec<StoredProvider>,
     editing_id: Option<ProviderInstanceId>,
+    kind: ProviderKind,
     name_input: Entity<InputState>,
     endpoint_input: Entity<InputState>,
     api_key_input: Entity<InputState>,
@@ -74,6 +75,7 @@ impl ProviderDialogView {
             bridge,
             providers,
             editing_id: None,
+            kind: ProviderKind::OpenAiCompatible,
             name_input,
             endpoint_input,
             api_key_input,
@@ -97,6 +99,7 @@ impl ProviderDialogView {
         cx: &mut Context<Self>,
     ) {
         self.editing_id = None;
+        self.kind = ProviderKind::OpenAiCompatible;
         self.error_message = None;
         self.status_message = None;
         self.discovered_models.clear();
@@ -108,6 +111,30 @@ impl ProviderDialogView {
         });
         self.api_key_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
+            state.set_placeholder("Paste API key (optional for localhost)", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn apply_opencode_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_id = None;
+        self.kind = ProviderKind::OpenCode;
+        self.error_message = None;
+        self.status_message = None;
+        self.discovered_models.clear();
+        self.name_input.update(cx, |state, cx| {
+            state.set_value("OpenCode", window, cx);
+        });
+        self.endpoint_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.api_key_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.set_placeholder(
+                "Optional server password for an external OpenCode server",
+                window,
+                cx,
+            );
         });
         cx.notify();
     }
@@ -119,6 +146,7 @@ impl ProviderDialogView {
         cx: &mut Context<Self>,
     ) {
         self.editing_id = Some(provider.instance.id.clone());
+        self.kind = provider.instance.kind;
         self.error_message = None;
         self.status_message = None;
         self.discovered_models.clear();
@@ -130,17 +158,17 @@ impl ProviderDialogView {
         self.endpoint_input.update(cx, |state, cx| {
             state.set_value(endpoint, window, cx);
         });
+        let placeholder = match (provider.instance.kind, provider.has_credential) {
+            (ProviderKind::OpenCode, true) => "Paste new server password to replace stored secret",
+            (ProviderKind::OpenCode, false) => {
+                "Optional server password for an external OpenCode server"
+            }
+            (_, true) => "Paste new API key to replace stored key",
+            (_, false) => "Paste API key (optional for localhost)",
+        };
         self.api_key_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
-            state.set_placeholder(
-                if provider.has_credential {
-                    "Paste new API key to replace stored key"
-                } else {
-                    "Paste API key (optional for localhost)"
-                },
-                window,
-                cx,
-            );
+            state.set_placeholder(placeholder, window, cx);
         });
         cx.notify();
     }
@@ -158,12 +186,16 @@ impl ProviderDialogView {
             cx.notify();
             return;
         }
-        let endpoint = match validate_base_url(&raw_endpoint) {
-            Ok(normalized) => normalized,
-            Err(error) => {
-                self.error_message = Some(error.to_string());
-                cx.notify();
-                return;
+        let endpoint = if self.kind == ProviderKind::OpenCode && raw_endpoint.is_empty() {
+            None
+        } else {
+            match validate_base_url(&raw_endpoint) {
+                Ok(normalized) => Some(normalized),
+                Err(error) => {
+                    self.error_message = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
             }
         };
 
@@ -173,9 +205,9 @@ impl ProviderDialogView {
             .unwrap_or_else(|| slugify_provider_id(&name));
         let instance = ProviderInstance {
             id: provider_id.clone(),
-            kind: ProviderKind::OpenAiCompatible,
+            kind: self.kind,
             display_name: name.clone(),
-            endpoint: Some(endpoint),
+            endpoint,
         };
         let key_value = (!raw_key.is_empty()).then(|| SecretValue::new(raw_key));
         self.busy = true;
@@ -208,6 +240,12 @@ impl ProviderDialogView {
                         this.editing_id = Some(stored.instance.id.clone());
                         this.reload_providers();
                         this.status_message = Some(match masked {
+                            Some(mask) if stored.instance.kind == ProviderKind::OpenCode => {
+                                format!(
+                                    "Saved {}. Server password stored securely as {mask}.",
+                                    stored.instance.display_name
+                                )
+                            }
                             Some(mask) => format!(
                                 "Saved {}. Key stored securely as {mask}.",
                                 stored.instance.display_name
@@ -601,6 +639,14 @@ impl Render for ProviderDialogView {
                                     })),
                             )
                             .child(
+                                Button::new("preset-opencode")
+                                    .small()
+                                    .label("OpenCode")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_opencode_preset(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("preset-openrouter")
                                     .small()
                                     .label("OpenRouter")
@@ -641,10 +687,16 @@ impl Render for ProviderDialogView {
                     )
                     .child(
                         Field::new()
-                            .label("Base URL")
-                            .description(
-                                "HTTPS required for remote endpoints; HTTP allowed for localhost.",
-                            )
+                            .label(if self.kind == ProviderKind::OpenCode {
+                                "Server URL (optional)"
+                            } else {
+                                "Base URL"
+                            })
+                            .description(if self.kind == ProviderKind::OpenCode {
+                                "Leave blank to auto-start local `opencode serve`; remote servers use HTTPS."
+                            } else {
+                                "HTTPS required for remote endpoints; HTTP allowed for localhost."
+                            })
                             .child(
                                 Input::new(&self.endpoint_input)
                                     .id("provider-endpoint-input")
@@ -653,10 +705,16 @@ impl Render for ProviderDialogView {
                     )
                     .child(
                         Field::new()
-                            .label("API key")
-                            .description(
-                                "Stored only in your OS keyring or encrypted vault. Keys are never shown again.",
-                            )
+                            .label(if self.kind == ProviderKind::OpenCode {
+                                "Server password (optional)"
+                            } else {
+                                "API key"
+                            })
+                            .description(if self.kind == ProviderKind::OpenCode {
+                                "Only needed for an external OpenCode server. Stored in your OS keyring or encrypted vault."
+                            } else {
+                                "Stored only in your OS keyring or encrypted vault. Keys are never shown again."
+                            })
                             .child(
                                 Input::new(&self.api_key_input)
                                     .id("provider-apikey-input")
@@ -748,6 +806,18 @@ impl Render for ProviderDialogView {
                             .is_some_and(is_local_url);
                         let key_tag = if stored.instance.kind == ProviderKind::CodexAppServer {
                             Tag::secondary().outline().small().child("Official CLI")
+                        } else if stored.instance.kind == ProviderKind::OpenCode {
+                            if stored.has_credential {
+                                let mask = stored
+                                    .masked_last4
+                                    .as_deref()
+                                    .map_or_else(|| "••••".to_owned(), |tail| format!("••••{tail}"));
+                                Tag::success().outline().small().child(mask)
+                            } else if stored.instance.endpoint.is_some() {
+                                Tag::secondary().outline().small().child("OpenCode server")
+                            } else {
+                                Tag::secondary().outline().small().child("OpenCode · local")
+                            }
                         } else if stored.has_credential {
                             let mask = stored
                                 .masked_last4
@@ -817,16 +887,28 @@ impl Render for ProviderDialogView {
                                             .text_color(theme.muted_foreground)
                                             .truncate()
                                             .child(
-                                                stored
-                                                    .instance
-                                                    .endpoint
-                                                    .clone()
-                                                    .unwrap_or_else(|| "CLI harness".to_owned()),
+                                                stored.instance.endpoint.clone().unwrap_or_else(|| {
+                                                    match stored.instance.kind {
+                                                        ProviderKind::CodexAppServer => {
+                                                            "CLI harness".to_owned()
+                                                        }
+                                                        ProviderKind::OpenCode => {
+                                                            "Local `opencode serve` (auto-start)"
+                                                                .to_owned()
+                                                        }
+                                                        ProviderKind::OpenAiCompatible => {
+                                                            "No endpoint".to_owned()
+                                                        }
+                                                    }
+                                                }),
                                             ),
                                     ),
                             )
                             .when(
-                                stored.instance.kind == ProviderKind::OpenAiCompatible,
+                                matches!(
+                                    stored.instance.kind,
+                                    ProviderKind::OpenAiCompatible | ProviderKind::OpenCode
+                                ),
                                 |this| {
                                     this.child(
                                         Button::new(edit_id)

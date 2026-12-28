@@ -139,6 +139,8 @@ pub enum ProviderKind {
     OpenAiCompatible,
     /// Official OpenAI Codex `app-server` JSON-RPC harness (`AgentRuntime`).
     CodexAppServer,
+    /// OpenCode 2 HTTP/SSE agent server (`AgentRuntime`).
+    OpenCode,
 }
 
 /// Configured provider instance without secrets.
@@ -224,6 +226,20 @@ impl Capabilities {
             supports_resume: true,
             supports_native_approvals: true,
             supports_mcp_tools: true,
+            sandbox_owner: SandboxOwner::Harness,
+        }
+    }
+
+    /// Capability set for the OpenCode 2 harness. OpenCode runs its own tools and
+    /// MCP configuration, so `echobot` does not attach MCP tools to it.
+    #[must_use]
+    pub const fn opencode_default() -> Self {
+        Self {
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_resume: true,
+            supports_native_approvals: true,
+            supports_mcp_tools: false,
             sandbox_owner: SandboxOwner::Harness,
         }
     }

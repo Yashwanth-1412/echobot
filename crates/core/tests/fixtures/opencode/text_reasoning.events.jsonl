@@ -1,0 +1,10 @@
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:thinking-0","provider_item_id":"msg_a1","kind":"thinking"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:thinking-0","block_index":0,"delta":{"type":"thinking_delta","text":"Look at the "}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:thinking-0","block_index":0,"delta":{"type":"thinking_delta","text":"module layout."}}
+{"event":"item_started","turn_id":"turn-1","item_id":"turn-1:message-1","provider_item_id":"msg_a1","kind":"assistant_message"}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message-1","block_index":0,"delta":{"type":"text_delta","text":"First split the parser, "}}
+{"event":"block_delta","turn_id":"turn-1","item_id":"turn-1:message-1","block_index":0,"delta":{"type":"text_delta","text":"then the printer."}}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:thinking-0","provider_item_id":"msg_a1","kind":"thinking","status":"completed","blocks":[{"type":"thinking","text":"Look at the module layout.","redacted":false}]}
+{"event":"item_completed","turn_id":"turn-1","item_id":"turn-1:message-1","provider_item_id":"msg_a1","kind":"assistant_message","status":"completed","blocks":[{"type":"text","text":"First split the parser, then the printer."}]}
+{"event":"usage_updated","turn_id":"turn-1","usage":{"input_tokens":525,"output_tokens":42,"cached_input_tokens":400,"reasoning_tokens":12,"total_tokens":567},"mode":"delta"}
+{"event":"turn_completed","turn_id":"turn-1","status":"completed","stop_reason":{"kind":"end_turn","source":"provider","raw":"stop"},"usage":{"input_tokens":525,"output_tokens":42,"cached_input_tokens":400,"reasoning_tokens":12,"total_tokens":567},"usage_mode":"cumulative"}

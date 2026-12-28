@@ -1,0 +1,9 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Summarize"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"session.step.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","agent":"build","model":{"providerID":"opencode","id":"big-pickle"},"started":1}}
+{"id":"evt_04","type":"session.text.delta","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","ordinal":0,"delta":"The project "}}
+{"id":"evt_05","type":"session.retry.scheduled","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","attempt":1,"at":2,"error":{"type":"provider.rate-limit","message":"slow down"}}}
+{"id":"evt_06","type":"session.step.failed","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","error":{"type":"provider.auth","message":"Invalid API key","status":401}}}
+{"id":"evt_07","type":"session.execution.failed","data":{"sessionID":"ses_fixture","error":{"type":"provider.auth","message":"Invalid API key","status":401}}}
+{"id":"evt_08","type":"session.text.delta","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","ordinal":0,"delta":"never shown"}}
