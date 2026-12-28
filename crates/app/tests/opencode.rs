@@ -696,11 +696,23 @@ async_test!(opencode_models_session_reuse_resume_and_redaction, {
     );
     mock.emit(
         "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "secret OpenCode-Pass" }),
+    );
+    mock.emit(
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "word-123456 " }),
+    );
+    mock.emit(
+        "session.text.delta",
         json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "from OpenCode." }),
     );
     mock.emit(
         "session.text.ended",
-        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "text": "Hello from OpenCode." }),
+        json!({
+            "assistantMessageID": "msg_a1",
+            "ordinal": 0,
+            "text": format!("Hello secret {PASSWORD} from OpenCode.")
+        }),
     );
     mock.emit(
         "session.step.ended",
@@ -742,7 +754,10 @@ async_test!(opencode_models_session_reuse_resume_and_redaction, {
         .iter()
         .find(|item| item.kind == ItemKind::AssistantMessage)
         .ok_or_else(|| fail("missing assistant item"))?;
-    assert_eq!(assistant_text(&assistant.blocks), "Hello from OpenCode.");
+    assert_eq!(
+        assistant_text(&assistant.blocks),
+        "Hello secret [REDACTED] from OpenCode."
+    );
     assert!(
         session.turns[0]
             .items
@@ -1277,3 +1292,124 @@ async_test!(opencode_steer_and_interrupt_control_the_running_turn, {
     runtime.shutdown().await?;
     Ok(())
 });
+
+#[cfg(unix)]
+#[test]
+fn opencode_embedded_server_lifecycle_and_shutdown() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    run_async(async {
+        let temp = TempDir::new("embedded")?;
+        let script = temp.path.join("fake-opencode");
+        let metadata = temp.path.join("metadata.json");
+        let script_text = r#"#!/usr/bin/env python3
+import base64, http.server, json, os, sys
+
+METADATA_PATH = __METADATA_PATH__
+args = sys.argv[1:]
+password = os.environ.get("OPENCODE_PASSWORD", "")
+metadata = {
+    "args": args,
+    "password": password,
+    "legacy": os.environ.get("OPENCODE_SERVER_PASSWORD"),
+    "pid": os.getpid(),
+}
+with open(METADATA_PATH, "w") as handle:
+    json.dump(metadata, handle)
+expected = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.headers.get("Authorization") != expected:
+            self.reply(401, {"_tag": "UnauthorizedError", "message": "Authentication required"})
+        elif self.path == "/api/info":
+            self.reply(200, {"version": "2.6.7"})
+        elif self.path == "/api/model":
+            self.reply(200, {
+                "location": {"directory": "/tmp"},
+                "data": [{
+                    "id": "embedded-model",
+                    "providerID": "opencode",
+                    "type": "chat",
+                    "name": "Embedded Model",
+                    "enabled": True,
+                }],
+            })
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(f"server listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
+server.serve_forever()
+"#
+        .replace(
+            "__METADATA_PATH__",
+            &json!(metadata.to_string_lossy()).to_string(),
+        );
+        std::fs::write(&script, script_text)?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let runtime = RuntimeHandle::with_opencode_options(
+            Store::open_in_memory()?,
+            Arc::new(MemorySecretStore::new()),
+            Arc::new(OpenAiCompatChatModel::new(OpenAiCompatConfig::default())?),
+            RuntimeConfig::new(),
+            OpenCodeOptions {
+                binary: Some(script),
+                ..OpenCodeOptions::default()
+            },
+        );
+        let provider_id = ProviderInstanceId::new("local-opencode");
+        runtime.upsert_provider(&ProviderInstance {
+            id: provider_id.clone(),
+            kind: ProviderKind::OpenCode,
+            display_name: "Local OpenCode".to_owned(),
+            endpoint: None,
+        })?;
+        let models = runtime.list_models(&provider_id).await?;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "opencode/embedded-model");
+        let recorded: Value = serde_json::from_slice(&std::fs::read(&metadata)?)?;
+        let args = recorded["args"]
+            .as_array()
+            .ok_or_else(|| fail("missing recorded args"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(args, ["serve", "--hostname=127.0.0.1", "--port=0"]);
+        let password = recorded["password"]
+            .as_str()
+            .ok_or_else(|| fail("missing generated password"))?;
+        assert_eq!(password.len(), 64);
+        assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(recorded["legacy"].is_null());
+        let pid = recorded["pid"]
+            .as_i64()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| fail("missing recorded pid"))?;
+        runtime.shutdown().await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rustix::process::test_kill_process(pid).is_ok()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            rustix::process::test_kill_process(pid).is_err(),
+            "embedded server still runs after runtime shutdown"
+        );
+        Ok(())
+    })
+}
