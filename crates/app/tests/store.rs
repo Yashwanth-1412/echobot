@@ -978,15 +978,20 @@ fn native_sessions_migrate_from_v1_and_cascade_with_threads_and_providers() -> T
     let mut store = Store::open(&path)?;
     assert!(store.get_thread(&thread_id)?.is_some());
     assert_eq!(store.native_session(&thread_id, &provider_id)?, None);
-    let session = |id: &str| NativeSession {
-        session_id: id.to_owned(),
-        workspace_root: "/workspace/native".to_owned(),
-    };
+    let session = |id: &str| NativeSession::new(id, "/workspace/native");
     store.set_native_session(&thread_id, &provider_id, &session("ses_first"))?;
-    store.set_native_session(&thread_id, &provider_id, &session("ses_second"))?;
+    let enriched = NativeSession {
+        session_id: "ses_second".to_owned(),
+        workspace_root: "/workspace/native".to_owned(),
+        parent_session_id: Some("ses_first".to_owned()),
+        last_message_id: Some("msg_42".to_owned()),
+        mcp_servers: vec!["orch".to_owned()],
+        server_version: Some("2.6.7".to_owned()),
+    };
+    store.set_native_session(&thread_id, &provider_id, &enriched)?;
     assert_eq!(
         store.native_session(&thread_id, &provider_id)?,
-        Some(session("ses_second"))
+        Some(enriched)
     );
     assert!(store.delete_provider(&provider_id)?);
     assert_eq!(store.native_session(&thread_id, &provider_id)?, None);
@@ -1008,7 +1013,7 @@ fn schema_uses_migrations_and_contains_no_secret_columns() -> TestResult {
     }
     let conn = rusqlite::Connection::open(&path)?;
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
     let names: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master
@@ -1066,5 +1071,47 @@ fn schema_uses_migrations_and_contains_no_secret_columns() -> TestResult {
             .iter()
             .any(|column| column == "masked_last4")
     );
+    Ok(())
+}
+
+#[test]
+fn v2_to_v3_migration_preserves_native_sessions_and_adds_metadata_columns() -> TestResult {
+    let temp = TempDir::new("migrate-v3")?;
+    let path = temp.db_path();
+    let (thread_id, provider_id) = {
+        let mut store = Store::open(&path)?;
+        let (_agent, thread_id, model) = seed_thread(&mut store, "v2")?;
+        (thread_id, model.provider)
+    };
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch(
+            "DROP TABLE native_sessions;
+             CREATE TABLE native_sessions (
+                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                 provider_id TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
+                 session_id TEXT NOT NULL,
+                 workspace_root TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (thread_id, provider_id)
+             ) STRICT;
+             PRAGMA user_version = 2;",
+        )?;
+        conn.execute(
+            "INSERT INTO native_sessions (thread_id, provider_id, session_id, workspace_root, updated_at_ms)
+             VALUES (?1, ?2, 'ses_legacy', '/workspace/v2', 1)",
+            rusqlite::params![thread_id.as_str(), provider_id.as_str()],
+        )?;
+    }
+    let store = Store::open(&path)?;
+    let loaded = store
+        .native_session(&thread_id, &provider_id)?
+        .ok_or("missing migrated native session")?;
+    assert_eq!(loaded.session_id, "ses_legacy");
+    assert_eq!(loaded.workspace_root, "/workspace/v2");
+    assert_eq!(loaded.parent_session_id, None);
+    assert_eq!(loaded.last_message_id, None);
+    assert!(loaded.mcp_servers.is_empty());
+    assert_eq!(loaded.server_version, None);
     Ok(())
 }

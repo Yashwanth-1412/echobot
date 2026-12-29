@@ -1,0 +1,5 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Run task"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"form.created","data":{"form":{"id":"frm_ext","sessionID":"ses_fixture","title":"External Prompt","fields":[{"key":"ext","type":"external"}]}}}
+{"id":"evt_04","type":"session.execution.succeeded","data":{"sessionID":"ses_fixture"}}

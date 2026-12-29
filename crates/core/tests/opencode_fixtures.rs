@@ -10,7 +10,10 @@ use core::protocol::{
     SessionStatus, StopReasonKind, StopReasonSource, ThreadId, TurnId, TurnStatus, Usage,
 };
 use core::reducers::ReducedEvent;
-use core::reducers::opencode::{OpenCodeAction, OpenCodeConfig, OpenCodeLimits, OpenCodeReducer};
+use core::reducers::opencode::{
+    OpenCodeAction, OpenCodeConfig, OpenCodeErrorKind, OpenCodeLimits, OpenCodeReducer,
+    classify_opencode_error,
+};
 use serde_json::{Value, json};
 use std::error::Error;
 
@@ -41,6 +44,9 @@ const FIXTURES: &[Fixture] = &[
     fixture!("interrupted"),
     fixture!("failed"),
     fixture!("form"),
+    fixture!("question_answered"),
+    fixture!("malformed_form"),
+    fixture!("orchestration_events"),
 ];
 
 struct Reduced {
@@ -175,9 +181,9 @@ fn golden_fixtures_match_and_replay_through_session() -> TestResult {
         for (index, event) in reduced.events.iter().enumerate() {
             assert_eq!(event.id.as_str(), format!("turn-1:oc-{}", index + 1));
         }
-        let forms: Vec<OpenCodeAction> = if fixture.name == "form" {
+        let forms: Vec<OpenCodeAction> = if fixture.name == "malformed_form" {
             vec![OpenCodeAction::CancelForm {
-                form_id: "frm_theme".to_owned(),
+                form_id: "frm_ext".to_owned(),
             }]
         } else {
             Vec::new()
@@ -491,5 +497,147 @@ fn oversized_approval_arguments_stay_valid_bounded_json() -> TestResult {
             .as_str()
             .is_some_and(|content| content.contains("truncated"))
     );
+    Ok(())
+}
+
+#[test]
+fn error_classifier_categorizes_and_marks_retryability() {
+    let cases = [
+        (
+            "rate_limit",
+            Some(429),
+            "Too many requests",
+            OpenCodeErrorKind::RateLimit,
+            true,
+        ),
+        (
+            "error",
+            Some(429),
+            "Free usage limit reached",
+            OpenCodeErrorKind::QuotaExceeded,
+            false,
+        ),
+        (
+            "auth",
+            Some(401),
+            "Invalid API key",
+            OpenCodeErrorKind::Authentication,
+            false,
+        ),
+        (
+            "error",
+            Some(400),
+            "context length exceeded",
+            OpenCodeErrorKind::ContextOverflow,
+            false,
+        ),
+        (
+            "error",
+            Some(404),
+            "model not found",
+            OpenCodeErrorKind::ModelUnavailable,
+            false,
+        ),
+        (
+            "timeout",
+            Some(504),
+            "timed out",
+            OpenCodeErrorKind::Timeout,
+            true,
+        ),
+        (
+            "network",
+            None,
+            "connection reset",
+            OpenCodeErrorKind::Network,
+            true,
+        ),
+        (
+            "server",
+            Some(502),
+            "bad gateway",
+            OpenCodeErrorKind::ServerError,
+            true,
+        ),
+    ];
+    for (err_type, status, message, expected_kind, expected_retryable) in cases {
+        let classified = classify_opencode_error(err_type, status, message);
+        assert_eq!(classified.kind, expected_kind, "{message}");
+        assert_eq!(classified.retryable, expected_retryable, "{message}");
+        assert!(!classified.friendly_message.is_empty(), "{message}");
+    }
+}
+
+#[test]
+fn interrupt_cancels_pending_questions_and_emits_cancel_actions() -> TestResult {
+    let mut reducer = reducer(OpenCodeLimits::default());
+    let mut events = Vec::new();
+    started(&mut reducer, &mut events);
+    let created = session_event(
+        "f1",
+        "form.created",
+        json!({
+            "form": {
+                "id": "frm_wait",
+                "sessionID": SESSION,
+                "title": "Confirm",
+                "fields": [{ "key": "ok", "type": "boolean" }]
+            }
+        }),
+    );
+    feed(&mut reducer, &mut events, created);
+    assert!(reducer.has_pending_forms());
+    assert!(!reducer.can_steer());
+    assert_eq!(reducer.pending_form_ids(), vec!["frm_wait".to_owned()]);
+    let step = reducer.feed(&session_event(
+        "f2",
+        "session.execution.interrupted",
+        json!({ "reason": "user" }),
+    ));
+    assert_eq!(
+        step.actions,
+        vec![OpenCodeAction::CancelForm {
+            form_id: "frm_wait".to_owned()
+        }]
+    );
+    events.extend(step.events);
+    assert!(reducer.is_terminated());
+    assert!(!reducer.has_pending_forms());
+    let session = replay(&events)?;
+    let turn = session.turns.first().ok_or("missing turn")?;
+    assert_eq!(turn.status, TurnStatus::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn duplicate_orchestration_event_ids_are_ignored() -> TestResult {
+    let mut reducer = reducer(OpenCodeLimits::default());
+    let mut events = Vec::new();
+    started(&mut reducer, &mut events);
+    let retry = session_event(
+        "dup_retry",
+        "session.retry.scheduled",
+        json!({
+            "assistantMessageID": "msg_a1",
+            "attempt": 1,
+            "at": 1234,
+            "error": { "type": "rate_limit", "message": "wait", "status": 429 }
+        }),
+    );
+    let first = reducer.feed(&retry);
+    let second = reducer.feed(&retry);
+    assert_eq!(first.events.len(), 1);
+    assert!(second.events.is_empty());
+    events.extend(first.events);
+    events.extend(
+        reducer
+            .feed(&session_event(
+                "end",
+                "session.execution.succeeded",
+                json!({}),
+            ))
+            .events,
+    );
+    replay(&events)?;
     Ok(())
 }

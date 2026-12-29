@@ -1,0 +1,16 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Check status"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"session.created","data":{"sessionID":"ses_fixture","title":"Worker A"}}
+{"id":"evt_04","type":"session.updated","data":{"sessionID":"ses_fixture","title":"Worker A","outcome":"running"}}
+{"id":"evt_05","type":"session.step.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","agent":"coder","model":{"providerID":"opencode","id":"big-pickle"},"started":10}}
+{"id":"evt_06","type":"session.retry.scheduled","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","attempt":1,"at":2000,"error":{"type":"rate_limit","message":"Slow down","status":429,"retryAfterMs":1000}}}
+{"id":"evt_07","type":"session.compaction.started","data":{"sessionID":"ses_fixture","reason":"auto"}}
+{"id":"evt_08","type":"session.compaction.ended","data":{"sessionID":"ses_fixture","reason":"auto","text":"Compacted earlier tool logs"}}
+{"id":"evt_09","type":"session.compaction.failed","data":{"sessionID":"ses_fixture","reason":"manual","error":{"type":"timeout","message":"compaction timed out","status":504}}}
+{"id":"evt_10","type":"session.tool.progress","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_p1","metadata":{"title":"Running cargo test"}}}
+{"id":"evt_11","type":"session.revert.staged","data":{"sessionID":"ses_fixture","revert":{"messageID":"msg_a0"}}}
+{"id":"evt_12","type":"session.revert.committed","data":{"sessionID":"ses_fixture","to":"msg_a0"}}
+{"id":"evt_13","type":"session.revert.cleared","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_14","type":"session.usage.updated","data":{"sessionID":"ses_fixture","cost":0.01,"tokens":{"input":50,"output":25,"reasoning":5,"cache":{"read":10,"write":0}}}}
+{"id":"evt_15","type":"session.execution.succeeded","data":{"sessionID":"ses_fixture"}}

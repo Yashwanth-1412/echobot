@@ -2,6 +2,7 @@
 //! bounded, redirects are refused, and loopback requests bypass proxies so the
 //! password never leaves the machine in plain text.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -9,7 +10,11 @@ use reqwest::header::ACCEPT;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, redirect};
 use serde_json::{Value, json};
 
-use super::{ModelSelection, OpenCodeError};
+use super::{
+    MAX_ATTACHMENT_BYTES, McpServerConfig, McpServerInfo, McpServerStatus, ModelSelection,
+    OpenCodeCatalog, OpenCodeError, OpenCodeModelInfo, OpenCodeProviderInfo, OpenCodeUsageLimits,
+    SessionMessagesPage, UsageBudget, UsageMeter,
+};
 use crate::chat_model::{ChatModelError, ModelInfo, validate_base_url};
 use crate::runtime::is_loopback_endpoint;
 use crate::secrets::SecretValue;
@@ -21,6 +26,31 @@ const MAX_BODY_BYTES: usize = 4 << 20;
 const MAX_CATALOG_BYTES: usize = 32 << 20;
 const MAX_ERROR_BODY_BYTES: usize = 64 << 10;
 const MAX_DETAIL_BYTES: usize = 4096;
+const MAX_MCP_NAME_BYTES: usize = 64;
+const ALLOWED_DATA_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "text/plain",
+    "application/pdf",
+];
+
+/// File attachment sent with an OpenCode 2 prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptFile {
+    pub(crate) uri: String,
+    pub(crate) name: Option<String>,
+}
+
+/// Request payload for `POST /api/session/{id}/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptRequest<'a> {
+    pub(crate) id: Option<&'a str>,
+    pub(crate) text: &'a str,
+    pub(crate) files: &'a [PromptFile],
+    pub(crate) delivery: Option<&'a str>,
+}
 
 /// Settings read back from an existing native session.
 pub(crate) struct SessionInfo {
@@ -110,35 +140,47 @@ impl OpenCodeClient {
     }
 
     /// Checks that the endpoint is a reachable OpenCode 2 server that accepts the
-    /// password.
-    pub(crate) async fn verify(&self) -> Result<(), OpenCodeError> {
+    /// password, returning the verified version string. Falls back from `/api/info`
+    /// to `/global/health` while still requiring OpenCode major version 2.
+    pub(crate) async fn verify(&self) -> Result<String, OpenCodeError> {
         let info = self
             .send(self.request(Method::GET, "/api/info"), MAX_BODY_BYTES)
+            .await;
+        match info {
+            Ok(Some(body)) => {
+                if let Some(version) = body.get("version").and_then(Value::as_str) {
+                    return ensure_v2_version(version);
+                }
+            }
+            Ok(None)
+            | Err(OpenCodeError::Status {
+                status: 404 | 405, ..
+            })
+            | Err(OpenCodeError::Protocol(_)) => {}
+            Err(other) => return Err(other),
+        }
+        let health = self
+            .send(self.request(Method::GET, "/global/health"), MAX_BODY_BYTES)
             .await
             .map_err(|error| match error {
-                OpenCodeError::Status { status: 404, .. } | OpenCodeError::Protocol(_) => {
+                OpenCodeError::Status {
+                    status: 404 | 405, ..
+                }
+                | OpenCodeError::Protocol(_) => {
                     OpenCodeError::Unsupported("no OpenCode 2 server information".to_owned())
                 }
                 other => other,
             })?;
-        let Some(version) = info
+        let Some(version) = health
             .as_ref()
-            .and_then(|info| info.get("version"))
+            .and_then(|body| body.get("version"))
             .and_then(Value::as_str)
         else {
             return Err(OpenCodeError::Unsupported(
                 "server information has no version".to_owned(),
             ));
         };
-        let major = version.trim_start_matches('v').split('.').next();
-        if major == Some("2") {
-            Ok(())
-        } else {
-            Err(OpenCodeError::Unsupported(format!(
-                "version {}",
-                sanitize(version, 64)
-            )))
-        }
+        ensure_v2_version(version)
     }
 
     /// Enabled chat models as `provider/model`. Only ids and names are read,
@@ -149,6 +191,164 @@ impl OpenCodeClient {
             .as_array()
             .ok_or(OpenCodeError::Protocol("model list is not an array"))?;
         Ok(entries.iter().filter_map(model_info).collect())
+    }
+
+    /// Reads enriched model metadata, default model, and provider display names
+    /// without inspecting headers, bodies, settings, or credential fields.
+    pub(crate) async fn catalog(
+        &self,
+        location: Option<&str>,
+    ) -> Result<OpenCodeCatalog, OpenCodeError> {
+        let model_path = with_location("/api/model", location);
+        let entries = self.get_data(&model_path, MAX_CATALOG_BYTES).await?;
+        let entries = entries
+            .as_array()
+            .ok_or(OpenCodeError::Protocol("model list is not an array"))?;
+        let providers = self.providers(location).await.unwrap_or_default();
+        let provider_names: BTreeMap<&str, &str> = providers
+            .iter()
+            .map(|provider| (provider.id.as_str(), provider.name.as_str()))
+            .collect();
+        let default_model_id = self.default_model_id(location).await.unwrap_or(None);
+        let models = entries
+            .iter()
+            .filter_map(|entry| enriched_model_info(entry, &provider_names))
+            .collect();
+        Ok(OpenCodeCatalog {
+            default_model_id,
+            models,
+            providers,
+        })
+    }
+
+    async fn default_model_id(
+        &self,
+        location: Option<&str>,
+    ) -> Result<Option<String>, OpenCodeError> {
+        let path = with_location("/api/model/default", location);
+        let body = self
+            .send(self.request(Method::GET, &path), MAX_BODY_BYTES)
+            .await?;
+        let Some(data) = body.and_then(|mut body| body.get_mut("data").map(Value::take)) else {
+            return Ok(None);
+        };
+        if data.is_null() {
+            return Ok(None);
+        }
+        let provider_id = str_field(&data, "providerID");
+        let model_id = str_field(&data, "id");
+        Ok(match (provider_id, model_id) {
+            (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+            _ => None,
+        })
+    }
+
+    async fn providers(
+        &self,
+        location: Option<&str>,
+    ) -> Result<Vec<OpenCodeProviderInfo>, OpenCodeError> {
+        let path = with_location("/api/provider", location);
+        let data = self.get_data(&path, MAX_BODY_BYTES).await?;
+        let Some(entries) = data.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(entries
+            .iter()
+            .filter_map(|entry| {
+                Some(OpenCodeProviderInfo {
+                    id: str_field(entry, "id")?.to_owned(),
+                    name: str_field(entry, "name")?.to_owned(),
+                    activation: str_field(entry, "activation").unwrap_or("auto").to_owned(),
+                    integration_id: str_field(entry, "integrationID").map(str::to_owned),
+                })
+            })
+            .collect())
+    }
+
+    /// Reads workspace usage limits when supported by the server.
+    pub(crate) async fn usage_limits(
+        &self,
+        location: Option<&str>,
+    ) -> Result<Option<OpenCodeUsageLimits>, OpenCodeError> {
+        let path = with_location("/api/experimental/usage/limits", location);
+        let body = match self
+            .send(self.request(Method::GET, &path), MAX_BODY_BYTES)
+            .await
+        {
+            Ok(body) => body,
+            Err(OpenCodeError::Status {
+                status: 404 | 405, ..
+            })
+            | Err(OpenCodeError::Protocol(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(data) = body.and_then(|mut body| body.get_mut("data").map(Value::take)) else {
+            return Ok(None);
+        };
+        if data.is_null() {
+            return Ok(None);
+        }
+        Ok(parse_usage_limits(&data))
+    }
+
+    /// Registers or updates an MCP server definition for an optional location.
+    pub(crate) async fn put_mcp_server(
+        &self,
+        server: &str,
+        location: Option<&str>,
+        config: &McpServerConfig,
+    ) -> Result<(), OpenCodeError> {
+        let server = validate_mcp_server_name(server)?;
+        let path = with_location(&format!("/api/experimental/mcp/{server}"), location);
+        let body = json!({ "config": mcp_config_json(config)? });
+        self.call(self.request(Method::PUT, &path).json(&body))
+            .await
+    }
+
+    /// Removes a registered MCP server definition for an optional location.
+    pub(crate) async fn delete_mcp_server(
+        &self,
+        server: &str,
+        location: Option<&str>,
+    ) -> Result<(), OpenCodeError> {
+        let server = validate_mcp_server_name(server)?;
+        let path = with_location(&format!("/api/experimental/mcp/{server}"), location);
+        self.call(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Connects a registered MCP server.
+    pub(crate) async fn connect_mcp_server(
+        &self,
+        server: &str,
+        location: Option<&str>,
+    ) -> Result<(), OpenCodeError> {
+        let server = validate_mcp_server_name(server)?;
+        let path = with_location(&format!("/api/experimental/mcp/{server}/connect"), location);
+        self.call(self.request(Method::POST, &path)).await
+    }
+
+    /// Disconnects a registered MCP server.
+    pub(crate) async fn disconnect_mcp_server(
+        &self,
+        server: &str,
+        location: Option<&str>,
+    ) -> Result<(), OpenCodeError> {
+        let server = validate_mcp_server_name(server)?;
+        let path = with_location(
+            &format!("/api/experimental/mcp/{server}/disconnect"),
+            location,
+        );
+        self.call(self.request(Method::POST, &path)).await
+    }
+
+    /// Lists MCP servers and their statuses for an optional location.
+    pub(crate) async fn list_mcp_servers(
+        &self,
+        location: Option<&str>,
+    ) -> Result<Vec<McpServerInfo>, OpenCodeError> {
+        let path = with_location("/api/mcp", location);
+        let entries = list(self.get_data(&path, MAX_BODY_BYTES).await?)?;
+        Ok(entries.iter().filter_map(parse_mcp_server_info).collect())
     }
 
     pub(crate) async fn create_session(&self, body: &Value) -> Result<String, OpenCodeError> {
@@ -225,16 +425,29 @@ impl OpenCodeClient {
             .await
     }
 
-    /// Sends a prompt, returning the inbox entry id that announces its delivery.
-    pub(crate) async fn prompt(
+    /// Sends a prompt with optional idempotency id, file attachments, and delivery mode.
+    pub(crate) async fn prompt_with_request(
         &self,
         id: &str,
-        text: &str,
-        delivery: Option<&str>,
+        req: &PromptRequest<'_>,
     ) -> Result<String, OpenCodeError> {
         let path = format!("/api/session/{}/prompt", segment(id)?);
-        let mut body = json!({ "text": text });
-        if let Some(delivery) = delivery {
+        let mut body = json!({ "text": req.text });
+        if let Some(prompt_id) = req.id {
+            body["id"] = json!(prompt_id);
+        }
+        if !req.files.is_empty() {
+            let files: Vec<Value> = req
+                .files
+                .iter()
+                .map(|file| match &file.name {
+                    Some(name) => json!({ "uri": file.uri, "name": name }),
+                    None => json!({ "uri": file.uri }),
+                })
+                .collect();
+            body["files"] = Value::Array(files);
+        }
+        if let Some(delivery) = req.delivery {
             body["delivery"] = json!(delivery);
         }
         let request = self.request(Method::POST, &path).json(&body);
@@ -242,6 +455,127 @@ impl OpenCodeClient {
         let inbox_id =
             str_field(&entry, "id").ok_or(OpenCodeError::Protocol("prompt response has no id"))?;
         Ok(inbox_id.to_owned())
+    }
+
+    /// Forks a session (optionally before `before_message_id`), returning the new session id.
+    pub(crate) async fn fork_session(
+        &self,
+        id: &str,
+        before_message_id: Option<&str>,
+    ) -> Result<String, OpenCodeError> {
+        let path = format!("/api/session/{}/fork", segment(id)?);
+        let body = match before_message_id {
+            Some(before) => json!({ "before": segment(before)? }),
+            None => json!({}),
+        };
+        let request = self.request(Method::POST, &path).json(&body);
+        let forked = data(self.send(request, MAX_BODY_BYTES).await?)?;
+        let new_id =
+            str_field(&forked, "id").ok_or(OpenCodeError::Protocol("forked session has no id"))?;
+        Ok(segment(new_id)?.to_owned())
+    }
+
+    /// Deletes a session on the server, stopping any background work it owns.
+    pub(crate) async fn delete_session(&self, id: &str) -> Result<(), OpenCodeError> {
+        let path = format!("/api/session/{}", segment(id)?);
+        self.call(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Stages a revert to `message_id` (and optional `part_id`).
+    pub(crate) async fn stage_revert(
+        &self,
+        id: &str,
+        message_id: &str,
+        part_id: Option<&str>,
+    ) -> Result<Value, OpenCodeError> {
+        let path = format!("/api/session/{}/revert/stage", segment(id)?);
+        let mut body = json!({ "messageID": segment(message_id)? });
+        if let Some(part_id) = part_id {
+            body["partID"] = json!(part_id);
+        }
+        let request = self.request(Method::POST, &path).json(&body);
+        data(self.send(request, MAX_BODY_BYTES).await?)
+    }
+
+    /// Commits any staged revert on the session.
+    pub(crate) async fn commit_revert(&self, id: &str) -> Result<(), OpenCodeError> {
+        let path = format!("/api/session/{}/revert/commit", segment(id)?);
+        self.call(self.request(Method::POST, &path)).await
+    }
+
+    /// Clears any staged revert on the session.
+    pub(crate) async fn clear_revert(&self, id: &str) -> Result<(), OpenCodeError> {
+        let path = format!("/api/session/{}/revert", segment(id)?);
+        self.call(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Reads one page of session messages for history sync or fork/revert inspection.
+    pub(crate) async fn list_messages(
+        &self,
+        id: &str,
+        limit: Option<u32>,
+        order: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<SessionMessagesPage, OpenCodeError> {
+        let mut path = format!("/api/session/{}/message", segment(id)?);
+        let mut query = Vec::new();
+        if let Some(limit) = limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(order) = order {
+            query.push(format!("order={}", percent_encode(order)));
+        }
+        if let Some(cursor) = cursor {
+            query.push(format!("cursor={}", percent_encode(cursor)));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let body = self
+            .send(self.request(Method::GET, &path), MAX_BODY_BYTES)
+            .await?
+            .ok_or(OpenCodeError::Protocol("message list response is empty"))?;
+        let messages = body
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or(OpenCodeError::Protocol("message list has no data array"))?;
+        let cursors = body.get("cursor");
+        Ok(SessionMessagesPage {
+            messages,
+            previous_cursor: cursors
+                .and_then(|c| str_field(c, "previous"))
+                .map(str::to_owned),
+            next_cursor: cursors
+                .and_then(|c| str_field(c, "next"))
+                .map(str::to_owned),
+        })
+    }
+
+    /// Stops OpenCode 2.3+ background jobs owned by `id` by forking its history
+    /// and deleting the original session. Returns `Ok(None)` when the server
+    /// does not support fork/delete or when deleting the original fails (rolling
+    /// back the fork so no orphan remains).
+    pub(crate) async fn reset_background_work(
+        &self,
+        id: &str,
+    ) -> Result<Option<String>, OpenCodeError> {
+        let fork_id = match self.fork_session(id, None).await {
+            Ok(fork_id) => fork_id,
+            Err(OpenCodeError::Status {
+                status: 404 | 405 | 501,
+                ..
+            }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match self.delete_session(id).await {
+            Ok(()) => Ok(Some(fork_id)),
+            Err(_) => {
+                let _ = self.delete_session(&fork_id).await;
+                Ok(None)
+            }
+        }
     }
 
     /// Stops the session's execution; a no-op when it is idle.
@@ -297,6 +631,22 @@ impl OpenCodeClient {
         list(self.get_data(&path, MAX_BODY_BYTES).await?)
     }
 
+    pub(crate) async fn reply_form(
+        &self,
+        id: &str,
+        form_id: &str,
+        answer: &BTreeMap<String, Value>,
+    ) -> Result<(), OpenCodeError> {
+        let path = format!(
+            "/api/session/{}/form/{}/reply",
+            segment(id)?,
+            segment(form_id)?
+        );
+        let body = json!({ "answer": answer });
+        self.call(self.request(Method::POST, &path).json(&body))
+            .await
+    }
+
     pub(crate) async fn cancel_form(
         &self,
         id: &str,
@@ -338,6 +688,380 @@ pub(crate) fn model_json(model: &ModelSelection) -> Value {
         value["variant"] = json!(variant);
     }
     value
+}
+
+fn ensure_v2_version(version: &str) -> Result<String, OpenCodeError> {
+    let trimmed = version.trim();
+    let major = trimmed.trim_start_matches('v').split('.').next();
+    if major == Some("2") {
+        Ok(sanitize(trimmed, 64))
+    } else {
+        Err(OpenCodeError::Unsupported(format!(
+            "version {}",
+            sanitize(trimmed, 64)
+        )))
+    }
+}
+
+fn with_location(path: &str, location: Option<&str>) -> String {
+    match location.filter(|loc| !loc.trim().is_empty()) {
+        Some(directory) => format!("{path}?location[directory]={}", percent_encode(directory)),
+        None => path.to_owned(),
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Validates an MCP server name so it is safe as both a URL segment and permission namespace.
+pub(crate) fn validate_mcp_server_name(name: &str) -> Result<&str, OpenCodeError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_MCP_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if valid {
+        Ok(name)
+    } else {
+        Err(OpenCodeError::InvalidEndpoint(
+            "MCP server name must contain only ASCII letters, digits, '-' or '_'".to_owned(),
+        ))
+    }
+}
+
+fn mcp_config_json(config: &McpServerConfig) -> Result<Value, OpenCodeError> {
+    match config {
+        McpServerConfig::Local {
+            command,
+            cwd,
+            environment,
+            disabled,
+        } => {
+            if command.is_empty() || command[0].trim().is_empty() {
+                return Err(OpenCodeError::InvalidEndpoint(
+                    "local MCP server command cannot be empty".to_owned(),
+                ));
+            }
+            let mut value = json!({
+                "type": "local",
+                "command": command,
+            });
+            if let Some(cwd) = cwd {
+                value["cwd"] = json!(cwd);
+            }
+            if !environment.is_empty() {
+                value["environment"] = json!(environment);
+            }
+            if *disabled {
+                value["disabled"] = json!(true);
+            }
+            Ok(value)
+        }
+        McpServerConfig::Remote {
+            url,
+            headers,
+            oauth_disabled,
+            disabled,
+        } => {
+            let validated = validate_base_url(url).map_err(|error| {
+                OpenCodeError::InvalidEndpoint(format!("invalid MCP remote URL: {error}"))
+            })?;
+            let mut value = json!({
+                "type": "remote",
+                "url": validated,
+            });
+            if !headers.is_empty() {
+                value["headers"] = json!(headers);
+            }
+            if *oauth_disabled {
+                value["oauth"] = json!(false);
+            }
+            if *disabled {
+                value["disabled"] = json!(true);
+            }
+            Ok(value)
+        }
+    }
+}
+
+fn parse_mcp_server_info(entry: &Value) -> Option<McpServerInfo> {
+    let name = str_field(entry, "name")?.to_owned();
+    let title = str_field(entry, "title").map(str::to_owned);
+    let raw_status = entry.get("status");
+    let status = match raw_status.and_then(|s| {
+        if let Some(text) = s.as_str() {
+            Some(text)
+        } else {
+            str_field(s, "status").or_else(|| str_field(s, "type"))
+        }
+    }) {
+        Some("connected") => McpServerStatus::Connected,
+        Some("pending") => McpServerStatus::Pending,
+        Some("disabled") => McpServerStatus::Disabled,
+        Some("needs_auth") => McpServerStatus::NeedsAuth,
+        Some("failed") => {
+            let reason = raw_status
+                .and_then(|s| str_field(s, "error").or_else(|| str_field(s, "message")))
+                .map(|text| sanitize(text, MAX_DETAIL_BYTES))
+                .unwrap_or_else(|| "connection failed".to_owned());
+            McpServerStatus::Failed(reason)
+        }
+        Some(other) => McpServerStatus::Unknown(sanitize(other, 64)),
+        None => McpServerStatus::Unknown("unknown".to_owned()),
+    };
+    Some(McpServerInfo {
+        name,
+        status,
+        title,
+    })
+}
+
+fn enriched_model_info(
+    entry: &Value,
+    provider_names: &BTreeMap<&str, &str>,
+) -> Option<OpenCodeModelInfo> {
+    let chat = str_field(entry, "type").is_none_or(|kind| kind == "chat");
+    if !chat || entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let provider_id = str_field(entry, "providerID")?;
+    let model_id = str_field(entry, "id")?;
+    let limit = entry.get("limit");
+    let context_limit = limit.and_then(|l| l.get("context")).and_then(Value::as_u64);
+    let input_limit = limit.and_then(|l| l.get("input")).and_then(Value::as_u64);
+    let output_limit = limit.and_then(|l| l.get("output")).and_then(Value::as_u64);
+    let variants: Vec<String> = entry
+        .get("variants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|variant| str_field(variant, "id").map(str::to_owned))
+        .collect();
+    let default_variant = entry
+        .get("experimental")
+        .and_then(|exp| str_field(exp, "defaultVariant"))
+        .map(str::to_owned);
+    let first_cost = entry
+        .get("cost")
+        .and_then(Value::as_array)
+        .and_then(|costs| costs.first());
+    let input_cost_per_million = first_cost
+        .and_then(|c| c.get("input"))
+        .and_then(Value::as_f64);
+    let output_cost_per_million = first_cost
+        .and_then(|c| c.get("output"))
+        .and_then(Value::as_f64);
+    let is_free = matches!(
+        (input_cost_per_million, output_cost_per_million),
+        (Some(input), Some(output)) if input <= 0.0 && output <= 0.0
+    );
+    let capabilities = entry.get("capabilities");
+    let supports_tools = capabilities
+        .and_then(|c| c.get("tools"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let modalities = |key: &str| -> Vec<String> {
+        capabilities
+            .and_then(|c| c.get(key))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    Some(OpenCodeModelInfo {
+        id: format!("{provider_id}/{model_id}"),
+        provider_id: provider_id.to_owned(),
+        provider_name: provider_names.get(provider_id).copied().map(str::to_owned),
+        model_id: model_id.to_owned(),
+        display_name: str_field(entry, "name").map(str::to_owned),
+        family: str_field(entry, "family").map(str::to_owned),
+        status: str_field(entry, "status").map(str::to_owned),
+        variants,
+        default_variant,
+        context_limit,
+        input_limit,
+        output_limit,
+        input_cost_per_million,
+        output_cost_per_million,
+        is_free,
+        supports_tools,
+        input_modalities: modalities("input"),
+        output_modalities: modalities("output"),
+    })
+}
+
+fn parse_usage_limits(data: &Value) -> Option<OpenCodeUsageLimits> {
+    let workspace = data.get("workspace")?;
+    let workspace_id = str_field(workspace, "id")?.to_owned();
+    let workspace_name = str_field(workspace, "name").map(|name| sanitize(name, 128));
+    let usage_url = str_field(workspace, "usageURL")
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .map(str::to_owned);
+    let go = data.get("go");
+    let parse_meter = |value: Option<&Value>| -> Option<UsageMeter> {
+        let value = value?;
+        Some(UsageMeter {
+            percent: value.get("percent")?.as_f64()?.clamp(0.0, 100.0),
+            limited: value.get("limited")?.as_bool()?,
+            resets_at_ms: value.get("resetsAt")?.as_f64()? as i64,
+        })
+    };
+    let budgets = data
+        .get("budgets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|budget| {
+            let model_ids = budget
+                .get("models")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|model| {
+                    Some(format!(
+                        "{}/{}",
+                        str_field(model, "providerID")?,
+                        str_field(model, "modelID")?
+                    ))
+                })
+                .collect();
+            Some(UsageBudget {
+                id: str_field(budget, "id")?.to_owned(),
+                limit_usd: budget.get("limit")?.as_f64()?,
+                spent_usd: budget.get("spent")?.as_f64()?,
+                scope: str_field(budget, "scope").unwrap_or("each").to_owned(),
+                per: str_field(budget, "per").unwrap_or("set").to_owned(),
+                coverage: str_field(budget, "coverage").unwrap_or("all").to_owned(),
+                model_ids,
+                shared: budget
+                    .get("shared")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                resets_at_ms: budget.get("resetsAt")?.as_f64()? as i64,
+            })
+        })
+        .collect();
+    Some(OpenCodeUsageLimits {
+        workspace_id,
+        workspace_name,
+        usage_url,
+        go_rolling: parse_meter(go.and_then(|g| g.get("rolling"))),
+        go_weekly: parse_meter(go.and_then(|g| g.get("weekly"))),
+        go_monthly: parse_meter(go.and_then(|g| g.get("monthly"))),
+        budgets,
+    })
+}
+
+/// Validates a prompt attachment URI, MIME type, size limit, and path hygiene.
+pub fn validate_attachment_uri(
+    uri: &str,
+    declared_mime: &str,
+    declared_size: u64,
+) -> Result<String, OpenCodeError> {
+    if declared_size > MAX_ATTACHMENT_BYTES {
+        return Err(OpenCodeError::InvalidEndpoint(format!(
+            "attachment exceeds {MAX_ATTACHMENT_BYTES} bytes"
+        )));
+    }
+    if uri.contains('\0') {
+        return Err(OpenCodeError::InvalidEndpoint(
+            "attachment URI contains NUL byte".to_owned(),
+        ));
+    }
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let Some((header, payload)) = rest.split_once(',') else {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "data URI is missing comma separator".to_owned(),
+            ));
+        };
+        let Some(mime) = header.strip_suffix(";base64") else {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "data URI must be base64-encoded".to_owned(),
+            ));
+        };
+        if !ALLOWED_DATA_MIMES
+            .iter()
+            .any(|allowed| mime.eq_ignore_ascii_case(allowed))
+        {
+            return Err(OpenCodeError::InvalidEndpoint(format!(
+                "unsupported attachment MIME type: {}",
+                sanitize(mime, 64)
+            )));
+        }
+        if !declared_mime.is_empty() && !declared_mime.eq_ignore_ascii_case(mime) {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "attachment MIME type does not match data URI".to_owned(),
+            ));
+        }
+        let approx_decoded = u64::try_from(payload.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(3)
+            / 4;
+        if approx_decoded > MAX_ATTACHMENT_BYTES.saturating_add(3) {
+            return Err(OpenCodeError::InvalidEndpoint(format!(
+                "data URI payload exceeds {MAX_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        return Ok(uri.to_owned());
+    }
+    if let Some(path) = uri.strip_prefix("file://") {
+        if !path.starts_with('/') {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "file attachment URI must use an absolute path".to_owned(),
+            ));
+        }
+        let decoded_path = path.split('?').next().unwrap_or(path);
+        if decoded_path.split('/').any(|seg| seg == "..") {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "file attachment path cannot contain '..'".to_owned(),
+            ));
+        }
+        if is_sensitive_attachment_path(decoded_path) {
+            return Err(OpenCodeError::InvalidEndpoint(
+                "file attachment path points to a restricted credential file".to_owned(),
+            ));
+        }
+        return Ok(uri.to_owned());
+    }
+    Err(OpenCodeError::InvalidEndpoint(
+        "attachment URI must use data: or file:// scheme".to_owned(),
+    ))
+}
+
+fn is_sensitive_attachment_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let sensitive_segments = [
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+        "/.codex/",
+        "/.opencode/",
+        "/id_rsa",
+        "/id_ed25519",
+        "/auth.json",
+        "/credentials",
+    ];
+    if sensitive_segments
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    let filename = lower.rsplit('/').next().unwrap_or(&lower);
+    filename == ".env" || (filename.starts_with(".env.") && filename != ".env.example")
 }
 
 fn model_info(entry: &Value) -> Option<ModelInfo> {

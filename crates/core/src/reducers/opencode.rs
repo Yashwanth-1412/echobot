@@ -38,16 +38,179 @@
 
 use crate::protocol::{
     ApprovalDecisionKind, Block, BlockDelta, CoreError, EventId, EventPayload, ItemId, ItemKind,
-    ItemTerminalStatus, SandboxOwner, StopReason, StopReasonKind, StopReasonSource, ToolCallId,
+    ItemTerminalStatus, QuestionField, QuestionFieldKind, QuestionId, QuestionOption,
+    QuestionPromptState, SandboxOwner, StopReason, StopReasonKind, StopReasonSource, ToolCallId,
     TurnId, TurnTerminalStatus, Usage, UsageUpdateMode,
 };
 use crate::reducers::ReducedEvent;
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_DETAIL_BYTES: usize = 4096;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_APPROVAL_LIST_ITEMS: usize = 256;
+const MAX_FORM_FIELDS: usize = 32;
+const MAX_FORM_OPTIONS: usize = 128;
+const MAX_NOTICE_METADATA_BYTES: usize = 2048;
+
+/// Normalized error category for OpenCode 2 provider/execution errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeErrorKind {
+    /// Rate limited by provider (HTTP 429 or throttling message).
+    RateLimit,
+    /// Usage quota, credit, or subscription allowance exhausted.
+    QuotaExceeded,
+    /// Missing, expired, or rejected credentials (HTTP 401/403).
+    Authentication,
+    /// Requested model is missing, disabled, or outside plan.
+    ModelUnavailable,
+    /// Prompt or history exceeded the model context window.
+    ContextOverflow,
+    /// Network or connection failure.
+    Network,
+    /// Request or execution timed out.
+    Timeout,
+    /// Upstream provider or server failure (HTTP 5xx).
+    ServerError,
+    /// Invalid or malformed request (HTTP 400/422).
+    InvalidRequest,
+    /// Protocol or unexpected payload shape error.
+    Protocol,
+    /// Unclassified error.
+    Unknown,
+}
+
+impl OpenCodeErrorKind {
+    /// Machine-readable snake_case label for this error kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Authentication => "authentication",
+            Self::ModelUnavailable => "model_unavailable",
+            Self::ContextOverflow => "context_overflow",
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::ServerError => "server_error",
+            Self::InvalidRequest => "invalid_request",
+            Self::Protocol => "protocol",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Structured classification of an OpenCode 2 error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedOpenCodeError {
+    /// Normalized category.
+    pub kind: OpenCodeErrorKind,
+    /// Whether retrying the operation may succeed.
+    pub retryable: bool,
+    /// User-facing friendly summary (never embeds secrets).
+    pub friendly_message: String,
+}
+
+/// Classifies an OpenCode 2 structured error into a category, retryability flag,
+/// and concise friendly message.
+#[must_use]
+pub fn classify_opencode_error(
+    error_type: &str,
+    status: Option<u16>,
+    message: &str,
+) -> ClassifiedOpenCodeError {
+    let lower_type = error_type.to_ascii_lowercase().replace(['-', '_'], " ");
+    let lower_msg = message.to_ascii_lowercase().replace(['-', '_'], " ");
+    let contains = |needle: &str| lower_type.contains(needle) || lower_msg.contains(needle);
+    let kind = if contains("quota")
+        || contains("usage limit")
+        || contains("free usage")
+        || contains("insufficient credit")
+        || contains("billing")
+        || contains("allowance")
+    {
+        OpenCodeErrorKind::QuotaExceeded
+    } else if status == Some(429) || contains("rate limit") || contains("too many requests") {
+        OpenCodeErrorKind::RateLimit
+    } else if matches!(status, Some(401 | 403))
+        || contains("unauthorized")
+        || contains("forbidden")
+        || contains("auth")
+        || contains("invalid api key")
+        || contains("expired token")
+    {
+        OpenCodeErrorKind::Authentication
+    } else if contains("context length")
+        || contains("context window")
+        || contains("maximum context")
+        || contains("too many tokens")
+        || contains("prompt is too long")
+    {
+        OpenCodeErrorKind::ContextOverflow
+    } else if contains("model not found")
+        || contains("unknown model")
+        || contains("model unavailable")
+        || contains("not available on your plan")
+    {
+        OpenCodeErrorKind::ModelUnavailable
+    } else if contains("timeout") || contains("timed out") || status == Some(408 | 504) {
+        OpenCodeErrorKind::Timeout
+    } else if contains("connection")
+        || contains("network")
+        || contains("econnreset")
+        || contains("dns")
+        || contains("socket")
+    {
+        OpenCodeErrorKind::Network
+    } else if status.is_some_and(|code| code >= 500) || contains("internal server error") {
+        OpenCodeErrorKind::ServerError
+    } else if matches!(status, Some(400 | 422)) || contains("invalid request") {
+        OpenCodeErrorKind::InvalidRequest
+    } else if contains("protocol") {
+        OpenCodeErrorKind::Protocol
+    } else {
+        OpenCodeErrorKind::Unknown
+    };
+    let retryable = matches!(
+        kind,
+        OpenCodeErrorKind::RateLimit
+            | OpenCodeErrorKind::Timeout
+            | OpenCodeErrorKind::Network
+            | OpenCodeErrorKind::ServerError
+    );
+    let prefix = match kind {
+        OpenCodeErrorKind::QuotaExceeded => "Usage limit reached",
+        OpenCodeErrorKind::RateLimit => "Rate limited by provider",
+        OpenCodeErrorKind::Authentication => "Authentication failed",
+        OpenCodeErrorKind::ModelUnavailable => "Model unavailable",
+        OpenCodeErrorKind::ContextOverflow => "Context window exceeded",
+        OpenCodeErrorKind::Timeout => "Request timed out",
+        OpenCodeErrorKind::Network => "Network error",
+        OpenCodeErrorKind::ServerError => "Provider server error",
+        OpenCodeErrorKind::InvalidRequest => "Invalid request",
+        OpenCodeErrorKind::Protocol => "Protocol error",
+        OpenCodeErrorKind::Unknown => "OpenCode error",
+    };
+    let status_suffix = status
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    let trimmed = message.trim();
+    let friendly_message = if trimmed.is_empty() {
+        format!("{prefix}{status_suffix}")
+    } else {
+        truncate(
+            &format!("{prefix}{status_suffix}: {trimmed}"),
+            MAX_DETAIL_BYTES,
+        )
+    };
+    ClassifiedOpenCodeError {
+        kind,
+        retryable,
+        friendly_message,
+    }
+}
 
 /// Resource limits that fail a turn closed instead of growing without bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +296,18 @@ pub struct OpenCodePermission {
     item_id: ItemId,
 }
 
+/// An interactive question/form request waiting for a user reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeForm {
+    /// Native form id to reply to or cancel.
+    pub form_id: String,
+    /// Canonical id shown on the question prompt.
+    pub question_id: QuestionId,
+    /// Parsed interactive fields.
+    pub fields: Vec<QuestionField>,
+    item_id: ItemId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PartKey {
     Text {
@@ -185,8 +360,10 @@ pub struct OpenCodeReducer {
     parts: Vec<Part>,
     index: BTreeMap<PartKey, usize>,
     permissions: Vec<OpenCodePermission>,
+    forms: Vec<OpenCodeForm>,
     usage: Usage,
     finish: Option<(String, Option<String>)>,
+    last_message_id: Option<String>,
     output_bytes: usize,
     opened: usize,
     emitted: u64,
@@ -209,8 +386,10 @@ impl OpenCodeReducer {
             parts: Vec::new(),
             index: BTreeMap::new(),
             permissions: Vec::new(),
+            forms: Vec::new(),
             usage: Usage::default(),
             finish: None,
+            last_message_id: None,
             output_bytes: 0,
             opened: 0,
             emitted: 0,
@@ -264,10 +443,11 @@ impl OpenCodeReducer {
         self.awaiting_prompt = None;
     }
 
-    /// Whether a steer may be sent now: the turn is live and no approval waits.
+    /// Whether a steer may be sent now: the turn is live and no approval or
+    /// question waits.
     #[must_use]
     pub fn can_steer(&self) -> bool {
-        !self.terminated && self.permissions.is_empty()
+        !self.terminated && self.permissions.is_empty() && self.forms.is_empty()
     }
 
     /// Records a steer the server accepted as `inbox_id`.
@@ -305,6 +485,50 @@ impl OpenCodeReducer {
     #[must_use]
     pub fn has_pending_permissions(&self) -> bool {
         !self.permissions.is_empty()
+    }
+
+    /// The interactive question/form shown as `question_id`, while it waits.
+    #[must_use]
+    pub fn form(&self, question_id: &QuestionId) -> Option<&OpenCodeForm> {
+        self.forms
+            .iter()
+            .find(|form| &form.question_id == question_id)
+    }
+
+    /// Whether any interactive question/form is waiting for an answer.
+    #[must_use]
+    pub fn has_pending_forms(&self) -> bool {
+        !self.forms.is_empty()
+    }
+
+    /// Native form ids currently awaiting answers or cancellation.
+    #[must_use]
+    pub fn pending_form_ids(&self) -> Vec<String> {
+        self.forms.iter().map(|form| form.form_id.clone()).collect()
+    }
+
+    /// Latest OpenCode assistant message id observed during this turn.
+    #[must_use]
+    pub fn last_message_id(&self) -> Option<&str> {
+        self.last_message_id.as_deref()
+    }
+
+    /// Records the resolution sent for a waiting interactive question.
+    pub fn resolve_question(
+        &mut self,
+        question_id: &QuestionId,
+        state: QuestionPromptState,
+        answer_json: Option<String>,
+    ) -> Vec<ReducedEvent> {
+        let mut out = OpenCodeReduction::default();
+        if let Some(position) = self
+            .forms
+            .iter()
+            .position(|form| &form.question_id == question_id)
+        {
+            self.resolve_form_at(position, state, answer_json, &mut out);
+        }
+        out.events
     }
 
     /// Records the decision sent for a waiting approval.
@@ -418,14 +642,28 @@ impl OpenCodeReducer {
             }
             "session.execution.interrupted" => self.on_interrupted(data, out),
             "session.execution.failed" => self.on_failed(data, out),
+            "session.step.started" => self.on_step_started(data, out),
             "session.step.ended" => {
+                if let Some(id) = str_field(data, "assistantMessageID") {
+                    self.last_message_id = Some(truncate(id, MAX_NAME_BYTES));
+                }
                 if let Some(finish) = str_field(data, "finish") {
                     let raw = str_field(data, "rawFinish").map(str::to_owned);
                     self.finish = Some((finish.to_owned(), raw));
                 }
-                self.add_usage(data, out);
+                self.add_usage(data, UsageUpdateMode::Delta, out);
             }
-            "session.step.failed" => self.add_usage(data, out),
+            "session.step.failed" => self.add_usage(data, UsageUpdateMode::Delta, out),
+            "session.usage.updated" => self.add_usage(data, UsageUpdateMode::Cumulative, out),
+            "session.retry.scheduled" => self.on_retry_scheduled(data, out),
+            "session.compaction.started" => self.on_compaction_started(data, out),
+            "session.compaction.ended" => self.on_compaction_ended(data, out),
+            "session.compaction.failed" => self.on_compaction_failed(data, out),
+            "session.created" => self.on_session_lifecycle("session_created", data, out),
+            "session.updated" => self.on_session_lifecycle("session_updated", data, out),
+            "session.revert.staged" => self.on_revert_event("revert_staged", data, out),
+            "session.revert.committed" => self.on_revert_event("revert_committed", data, out),
+            "session.revert.cleared" => self.on_revert_event("revert_cleared", data, out),
             "session.text.delta" => self.on_text_delta(data, false, out),
             "session.text.ended" => self.on_text_ended(data, false, out),
             "session.reasoning.delta" => self.on_text_delta(data, true, out),
@@ -434,11 +672,14 @@ impl OpenCodeReducer {
             "session.tool.input.delta" => self.on_tool_input_delta(data, out),
             "session.tool.input.ended" => self.on_tool_input_ended(data, out),
             "session.tool.called" => self.on_tool_called(data, out),
+            "session.tool.progress" => self.on_tool_progress(data, out),
             "session.tool.success" => self.on_tool_settled(data, false, out),
             "session.tool.failed" => self.on_tool_settled(data, true, out),
             "permission.asked" => self.on_permission_asked(data, out),
             "permission.replied" => self.on_permission_replied(data, out),
             "form.created" => self.on_form_created(data, out),
+            "form.replied" => self.on_form_replied(data, out),
+            "form.cancelled" => self.on_form_cancelled(data, out),
             _ => {}
         }
     }
@@ -460,15 +701,22 @@ impl OpenCodeReducer {
 
     fn on_failed(&mut self, data: &Value, out: &mut OpenCodeReduction) {
         let error = data.get("error").unwrap_or(&Value::Null);
-        let kind = truncate(str_field(error, "type").unwrap_or("error"), MAX_NAME_BYTES);
+        let raw_type = str_field(error, "type").unwrap_or("error");
         let message = str_field(error, "message").unwrap_or("no detail");
         let status = error
             .get("status")
             .and_then(Value::as_u64)
-            .map(|status| format!(", HTTP {status}"))
-            .unwrap_or_default();
-        let reason = format!("OpenCode execution failed ({kind}{status}): {message}");
-        let stop = StopReason::error(StopReasonSource::Provider, Some(kind));
+            .and_then(|value| u16::try_from(value).ok());
+        let classified = classify_opencode_error(raw_type, status, message);
+        let reason = format!(
+            "{} [{}]",
+            classified.friendly_message,
+            classified.kind.as_str()
+        );
+        let stop = StopReason::error(
+            StopReasonSource::Provider,
+            Some(truncate(raw_type, MAX_NAME_BYTES)),
+        );
         self.terminate(TurnTerminalStatus::Failed, stop, Some(reason), out);
     }
 
@@ -488,7 +736,7 @@ impl OpenCodeReducer {
         self.terminate(TurnTerminalStatus::Completed, stop, None, out);
     }
 
-    fn add_usage(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+    fn add_usage(&mut self, data: &Value, mode: UsageUpdateMode, out: &mut OpenCodeReduction) {
         let Some(tokens) = data.get("tokens") else {
             return;
         };
@@ -511,13 +759,218 @@ impl OpenCodeReducer {
         if usage == Usage::default() {
             return;
         }
-        self.usage.reconcile(usage, UsageUpdateMode::Delta);
+        self.usage.reconcile(usage, mode);
         let payload = EventPayload::UsageUpdated {
             turn_id: self.config.turn_id.clone(),
             usage,
-            mode: UsageUpdateMode::Delta,
+            mode,
         };
         self.emit(payload, out);
+    }
+
+    fn emit_notice(
+        &mut self,
+        kind: &str,
+        message: String,
+        metadata: Option<Value>,
+        out: &mut OpenCodeReduction,
+    ) {
+        let Some(number) = self.allocate(out) else {
+            return;
+        };
+        let metadata_json = metadata.and_then(|value| {
+            let serialized = value.to_string();
+            if serialized.len() <= MAX_NOTICE_METADATA_BYTES {
+                Some(serialized)
+            } else {
+                Some(clip(&value, 256).to_string())
+                    .filter(|clipped| clipped.len() <= MAX_NOTICE_METADATA_BYTES)
+            }
+        });
+        let item_id = self.item_id("notice", number);
+        let payload = EventPayload::ItemCompleted {
+            turn_id: self.config.turn_id.clone(),
+            item_id,
+            provider_item_id: None,
+            kind: ItemKind::Notice,
+            status: ItemTerminalStatus::Completed,
+            blocks: vec![Block::Notice {
+                kind: truncate(kind, MAX_NAME_BYTES),
+                message: truncate(&message, MAX_DETAIL_BYTES),
+                metadata_json,
+            }],
+        };
+        self.emit(payload, out);
+    }
+
+    fn on_step_started(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        if let Some(id) = str_field(data, "assistantMessageID") {
+            self.last_message_id = Some(truncate(id, MAX_NAME_BYTES));
+        }
+        let agent = str_field(data, "agent").unwrap_or("default");
+        let model_label = data.get("model").and_then(|model| {
+            let provider = str_field(model, "providerID")?;
+            let id = str_field(model, "id")?;
+            Some(format!("{provider}/{id}"))
+        });
+        let message = match &model_label {
+            Some(model) => format!("Step started ({agent}, {model})"),
+            None => format!("Step started ({agent})"),
+        };
+        let metadata = json!({
+            "assistantMessageID": str_field(data, "assistantMessageID"),
+            "agent": agent,
+            "model": model_label,
+        });
+        self.emit_notice("step_started", message, Some(metadata), out);
+    }
+
+    fn on_retry_scheduled(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+        let at = data.get("at").and_then(Value::as_u64);
+        let error = data.get("error").unwrap_or(&Value::Null);
+        let raw_type = str_field(error, "type").unwrap_or("error");
+        let raw_message = str_field(error, "message").unwrap_or("");
+        let status = error
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let retry_after_ms = error.get("retryAfterMs").and_then(Value::as_u64);
+        let classified = classify_opencode_error(raw_type, status, raw_message);
+        let message = format!(
+            "Retry #{attempt} scheduled: {}",
+            classified.friendly_message
+        );
+        let metadata = json!({
+            "attempt": attempt,
+            "at": at,
+            "retryAfterMs": retry_after_ms,
+            "errorKind": classified.kind.as_str(),
+            "retryable": classified.retryable,
+            "status": status,
+        });
+        self.emit_notice("retry_scheduled", message, Some(metadata), out);
+    }
+
+    fn on_compaction_started(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let reason = str_field(data, "reason").unwrap_or("auto");
+        let message = format!("Context compaction started ({reason})");
+        self.emit_notice(
+            "compaction_started",
+            message,
+            Some(json!({ "reason": reason })),
+            out,
+        );
+    }
+
+    fn on_compaction_ended(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let reason = str_field(data, "reason").unwrap_or("auto");
+        let summary = str_field(data, "text").unwrap_or_default().trim();
+        let message = if summary.is_empty() {
+            format!("Context compaction finished ({reason})")
+        } else {
+            format!(
+                "Context compaction finished ({reason}): {}",
+                truncate(summary, 512)
+            )
+        };
+        self.emit_notice(
+            "compaction_ended",
+            message,
+            Some(json!({ "reason": reason })),
+            out,
+        );
+    }
+
+    fn on_compaction_failed(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let reason = str_field(data, "reason").unwrap_or("auto");
+        let error = data.get("error").unwrap_or(&Value::Null);
+        let raw_type = str_field(error, "type").unwrap_or("error");
+        let raw_message = str_field(error, "message").unwrap_or("");
+        let status = error
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let classified = classify_opencode_error(raw_type, status, raw_message);
+        let message = format!(
+            "Context compaction failed ({reason}): {}",
+            classified.friendly_message
+        );
+        self.emit_notice(
+            "compaction_failed",
+            message,
+            Some(json!({
+                "reason": reason,
+                "errorKind": classified.kind.as_str(),
+                "retryable": classified.retryable,
+            })),
+            out,
+        );
+    }
+
+    fn on_tool_progress(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let call_id = str_field(data, "id").unwrap_or("tool");
+        let metadata = data.get("metadata").cloned().unwrap_or(Value::Null);
+        let summary = metadata
+            .get("title")
+            .or_else(|| metadata.get("output"))
+            .or_else(|| metadata.get("message"))
+            .or_else(|| metadata.get("status"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let message = match summary {
+            Some(text) => format!("Tool {call_id}: {}", truncate(text, 512)),
+            None => format!("Tool {call_id} progress update"),
+        };
+        let meta = json!({
+            "callID": call_id,
+            "metadata": clip(&metadata, 256),
+        });
+        self.emit_notice("tool_progress", message, Some(meta), out);
+    }
+
+    fn on_session_lifecycle(&mut self, kind: &str, data: &Value, out: &mut OpenCodeReduction) {
+        let title = str_field(data, "title")
+            .or_else(|| data.get("info").and_then(|info| str_field(info, "title")));
+        let outcome = str_field(data, "outcome")
+            .or_else(|| data.get("info").and_then(|info| str_field(info, "outcome")));
+        let label = if kind == "session_created" {
+            "Session created"
+        } else {
+            "Session updated"
+        };
+        let message = match (title, outcome) {
+            (Some(title), Some(outcome)) => {
+                format!("{label}: {} ({outcome})", truncate(title, MAX_NAME_BYTES))
+            }
+            (Some(title), None) => format!("{label}: {}", truncate(title, MAX_NAME_BYTES)),
+            (None, Some(outcome)) => format!("{label} ({outcome})"),
+            (None, None) => label.to_owned(),
+        };
+        let metadata = json!({
+            "title": title.map(|value| truncate(value, MAX_NAME_BYTES)),
+            "outcome": outcome.map(|value| truncate(value, MAX_NAME_BYTES)),
+        });
+        self.emit_notice(kind, message, Some(metadata), out);
+    }
+
+    fn on_revert_event(&mut self, kind: &str, data: &Value, out: &mut OpenCodeReduction) {
+        let target = str_field(data, "to").or_else(|| {
+            data.get("revert")
+                .and_then(|revert| str_field(revert, "messageID"))
+        });
+        let label = match kind {
+            "revert_staged" => "Session revert staged",
+            "revert_committed" => "Session revert committed",
+            _ => "Session revert cleared",
+        };
+        let message = match target {
+            Some(id) => format!("{label} ({})", truncate(id, MAX_NAME_BYTES)),
+            None => label.to_owned(),
+        };
+        let metadata = target.map(|id| json!({ "messageID": truncate(id, MAX_NAME_BYTES) }));
+        self.emit_notice(kind, message, metadata, out);
     }
 
     fn on_text_delta(&mut self, data: &Value, thinking: bool, out: &mut OpenCodeReduction) {
@@ -1003,7 +1456,7 @@ impl OpenCodeReducer {
 
     fn on_form_created(&mut self, data: &Value, out: &mut OpenCodeReduction) {
         let form = data.get("form").unwrap_or(&Value::Null);
-        let Some(form_id) = str_field(form, "id") else {
+        let Some(form_id) = str_field(form, "id").filter(|id| !id.trim().is_empty()) else {
             self.fail_into(
                 "protocol_error",
                 "OpenCode sent an interactive form without an id".to_owned(),
@@ -1014,26 +1467,86 @@ impl OpenCodeReducer {
         if !self.seen_requests.insert(form_id.to_owned()) {
             return;
         }
-        if self.allocate(out).is_none() {
+        let Some(number) = self.allocate(out) else {
             return;
-        }
-        out.actions.push(OpenCodeAction::CancelForm {
-            form_id: form_id.to_owned(),
-        });
-        let title = str_field(form, "title").unwrap_or("question");
-        let question = form
-            .get("fields")
-            .and_then(Value::as_array)
-            .and_then(|fields| fields.first())
-            .and_then(|field| {
-                str_field(field, "description").or_else(|| str_field(field, "title"))
-            });
-        let question = question.map_or_else(String::new, |question| format!(": {question}"));
-        let reason = format!(
-            "OpenCode asked an interactive question ({title}{question}) that echobot cannot answer \
-             yet, so it was cancelled. Answer in a new message instead."
+        };
+        let title = truncate(
+            str_field(form, "title").unwrap_or("Question"),
+            MAX_NAME_BYTES,
         );
-        self.emit_error(reason, out);
+        let fields = match parse_form_fields(form) {
+            Ok(fields) => fields,
+            Err(reason) => {
+                out.actions.push(OpenCodeAction::CancelForm {
+                    form_id: form_id.to_owned(),
+                });
+                let message = format!(
+                    "OpenCode asked an unsupported or malformed form ({title}: {reason}), so it was cancelled."
+                );
+                self.emit_error(message, out);
+                return;
+            }
+        };
+        let question_id = QuestionId::new(format!("{}:question-{number}", self.config.id_prefix));
+        let item_id = self.item_id("question", number);
+        let payload = EventPayload::QuestionRequested {
+            turn_id: self.config.turn_id.clone(),
+            item_id: item_id.clone(),
+            question_id: question_id.clone(),
+            title,
+            fields: fields.clone(),
+        };
+        self.forms.push(OpenCodeForm {
+            form_id: form_id.to_owned(),
+            question_id,
+            fields,
+            item_id,
+        });
+        self.emit(payload, out);
+    }
+
+    fn on_form_replied(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let Some(form_id) = str_field(data, "id").or_else(|| str_field(data, "formID")) else {
+            return;
+        };
+        let answer_json = data.get("answer").map(|answer| {
+            let exact = answer.to_string();
+            if exact.len() <= self.config.limits.max_approval_bytes {
+                exact
+            } else {
+                clip(answer, 256).to_string()
+            }
+        });
+        if let Some(position) = self.forms.iter().position(|form| form.form_id == form_id) {
+            self.resolve_form_at(position, QuestionPromptState::Answered, answer_json, out);
+        }
+    }
+
+    fn on_form_cancelled(&mut self, data: &Value, out: &mut OpenCodeReduction) {
+        let Some(form_id) = str_field(data, "id").or_else(|| str_field(data, "formID")) else {
+            return;
+        };
+        if let Some(position) = self.forms.iter().position(|form| form.form_id == form_id) {
+            self.resolve_form_at(position, QuestionPromptState::Cancelled, None, out);
+        }
+    }
+
+    fn resolve_form_at(
+        &mut self,
+        position: usize,
+        state: QuestionPromptState,
+        answer_json: Option<String>,
+        out: &mut OpenCodeReduction,
+    ) {
+        let form = self.forms.remove(position);
+        let payload = EventPayload::QuestionResolved {
+            turn_id: self.config.turn_id.clone(),
+            item_id: form.item_id,
+            question_id: form.question_id,
+            state,
+            answer_json,
+        };
+        self.emit(payload, out);
     }
 
     fn fail_into(&mut self, raw: &str, message: String, out: &mut OpenCodeReduction) {
@@ -1072,6 +1585,11 @@ impl OpenCodeReducer {
         self.index.clear();
         while !self.permissions.is_empty() {
             self.resolve_at(0, ApprovalDecisionKind::Cancel, out);
+        }
+        while !self.forms.is_empty() {
+            let form_id = self.forms[0].form_id.clone();
+            out.actions.push(OpenCodeAction::CancelForm { form_id });
+            self.resolve_form_at(0, QuestionPromptState::Cancelled, None, out);
         }
         if let Some(reason) = failure {
             self.emit_error(reason, out);
@@ -1154,6 +1672,95 @@ impl OpenCodeReducer {
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
+}
+
+fn parse_form_fields(form: &Value) -> Result<Vec<QuestionField>, &'static str> {
+    let raw_fields = form
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or("missing fields array")?;
+    if raw_fields.is_empty() || raw_fields.len() > MAX_FORM_FIELDS {
+        return Err("invalid field count");
+    }
+    let mut keys = BTreeSet::new();
+    let mut fields = Vec::new();
+    for entry in raw_fields {
+        if entry.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let key = str_field(entry, "key")
+            .filter(|key| !key.trim().is_empty() && key.len() <= MAX_NAME_BYTES)
+            .ok_or("field missing key")?;
+        if !keys.insert(key.to_owned()) {
+            return Err("duplicate field key");
+        }
+        let options = parse_form_options(entry.get("options"))?;
+        let raw_type = str_field(entry, "type").ok_or("field missing type")?;
+        let kind = match raw_type {
+            "string" => {
+                if options.is_empty() {
+                    QuestionFieldKind::Text
+                } else {
+                    QuestionFieldKind::Select
+                }
+            }
+            "multiselect" => QuestionFieldKind::MultiSelect,
+            "boolean" => QuestionFieldKind::Boolean,
+            "number" => QuestionFieldKind::Number,
+            "integer" => QuestionFieldKind::Integer,
+            _ => return Err("unsupported field type"),
+        };
+        fields.push(QuestionField {
+            key: key.to_owned(),
+            title: str_field(entry, "title").map(|value| truncate(value, MAX_NAME_BYTES)),
+            description: str_field(entry, "description")
+                .map(|value| truncate(value, MAX_DETAIL_BYTES)),
+            kind,
+            required: entry
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            options,
+            allow_custom: entry
+                .get("custom")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            placeholder: str_field(entry, "placeholder")
+                .map(|value| truncate(value, MAX_NAME_BYTES)),
+            default_value: entry.get("default").cloned(),
+        });
+    }
+    if fields.is_empty() {
+        return Err("form has no visible fields");
+    }
+    Ok(fields)
+}
+
+fn parse_form_options(raw: Option<&Value>) -> Result<Vec<QuestionOption>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let entries = raw.as_array().ok_or("options must be an array")?;
+    if entries.len() > MAX_FORM_OPTIONS {
+        return Err("too many options");
+    }
+    let mut options = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let value = str_field(entry, "value")
+            .filter(|value| value.len() <= MAX_NAME_BYTES)
+            .ok_or("option missing value")?;
+        let label = str_field(entry, "label")
+            .filter(|label| label.len() <= MAX_NAME_BYTES)
+            .ok_or("option missing label")?;
+        let description =
+            str_field(entry, "description").map(|desc| truncate(desc, MAX_DETAIL_BYTES));
+        options.push(QuestionOption {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description,
+        });
+    }
+    Ok(options)
 }
 
 fn event_session(data: &Value) -> Option<&str> {

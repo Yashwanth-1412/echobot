@@ -25,8 +25,9 @@ use std::time::Duration;
 use core::protocol::{
     AgentId, Block, BlockDelta, Capabilities, Command, CoreError, Cursor, Event, EventId,
     EventPayload, ItemId, ItemKind, ItemTerminalStatus, ModelRef, ProviderInstance,
-    ProviderInstanceId, ProviderKind, SandboxOwner, Seq, Session, Snapshot, StopReason,
-    StopReasonSource, ThreadId, ToolCallId, TurnId, TurnTerminalStatus, Usage, UsageUpdateMode,
+    ProviderInstanceId, ProviderKind, QuestionField, QuestionId, QuestionOption,
+    QuestionPromptState, SandboxOwner, Seq, Session, Snapshot, StopReason, StopReasonSource,
+    ThreadId, ToolCallId, TurnId, TurnTerminalStatus, Usage, UsageUpdateMode,
 };
 use core::reducers::ReducedEvent;
 use futures_util::future::{Either, select};
@@ -979,6 +980,28 @@ impl RuntimeHandle {
     /// Returns a store or credential error when deletion fails.
     pub fn delete_provider(&self, id: &ProviderInstanceId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
+        let cleanup_bindings = {
+            let store = lock(&self.inner.store);
+            let provider = store.get_provider(id).map_err(RuntimeError::store)?;
+            match provider.filter(|p| p.instance.kind == ProviderKind::OpenCode) {
+                Some(provider) => store
+                    .list_native_sessions_for_provider(id)
+                    .map_err(RuntimeError::store)?
+                    .into_iter()
+                    .map(|(_, native)| {
+                        (
+                            provider
+                                .instance
+                                .endpoint
+                                .clone()
+                                .filter(|ep| !ep.is_empty()),
+                            native.session_id,
+                        )
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
         let key = SecretKey::for_provider(id).map_err(RuntimeError::secret)?;
         let secret_deleted = self
             .inner
@@ -989,6 +1012,7 @@ impl RuntimeHandle {
             let mut store = lock(&self.inner.store);
             store.delete_provider(id).map_err(RuntimeError::store)?
         };
+        self.schedule_opencode_cleanup(cleanup_bindings);
         Ok(provider_deleted || secret_deleted)
     }
 
@@ -1125,13 +1149,23 @@ impl RuntimeHandle {
     pub fn delete_agent(&self, id: &AgentId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
         let map = lock(&self.inner.threads);
-        let owned: Vec<ThreadId> = lock(&self.inner.store)
-            .list_threads_for_agent(id)
-            .map_err(RuntimeError::store)?
-            .into_iter()
-            .map(|thread| thread.id)
-            .collect();
-        self.delete_retiring(map, &owned, |store| store.delete_agent(id))
+        let (owned, cleanup_bindings) = {
+            let store = lock(&self.inner.store);
+            let owned: Vec<ThreadId> = store
+                .list_threads_for_agent(id)
+                .map_err(RuntimeError::store)?
+                .into_iter()
+                .map(|thread| thread.id)
+                .collect();
+            let mut bindings = Vec::new();
+            for thread_id in &owned {
+                collect_opencode_cleanup_bindings(&store, thread_id, &mut bindings)?;
+            }
+            (owned, bindings)
+        };
+        let deleted = self.delete_retiring(map, &owned, |store| store.delete_agent(id))?;
+        self.schedule_opencode_cleanup(cleanup_bindings);
+        Ok(deleted)
     }
 
     /// Creates a persistent thread row for an agent and initial model.
@@ -1211,9 +1245,16 @@ impl RuntimeHandle {
     pub fn delete_thread(&self, id: &ThreadId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
         let map = lock(&self.inner.threads);
-        self.delete_retiring(map, std::slice::from_ref(id), |store| {
+        let mut cleanup_bindings = Vec::new();
+        {
+            let store = lock(&self.inner.store);
+            collect_opencode_cleanup_bindings(&store, id, &mut cleanup_bindings)?;
+        }
+        let deleted = self.delete_retiring(map, std::slice::from_ref(id), |store| {
             store.delete_thread(id)
-        })
+        })?;
+        self.schedule_opencode_cleanup(cleanup_bindings);
+        Ok(deleted)
     }
 
     /// Deletes rows and retires the affected thread states while holding the
@@ -1512,6 +1553,82 @@ impl RuntimeHandle {
                         item_id,
                         tool_call_id,
                         decision,
+                    },
+                    true,
+                )
+            }
+            Command::RespondQuestion {
+                thread_id,
+                turn_id,
+                question_id,
+                answer,
+            } => {
+                let state_handle = self.thread_state(&thread_id)?;
+                let (session, item_id) = {
+                    let state = lock(&state_handle);
+                    let session = state.session.clone();
+                    let prompt_item = session
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.id == turn_id)
+                        .and_then(|turn| {
+                            turn.items.iter().find_map(|item| {
+                                item.blocks
+                                    .iter()
+                                    .any(|block| {
+                                        matches!(
+                                            block,
+                                            Block::QuestionPrompt {
+                                                question_id: id,
+                                                state: QuestionPromptState::Pending,
+                                                ..
+                                            } if id == &question_id
+                                        )
+                                    })
+                                    .then(|| item.id.clone())
+                            })
+                        })
+                        .ok_or_else(|| {
+                            RuntimeError::Core(format!("pending question not found: {question_id}"))
+                        })?;
+                    (session, prompt_item)
+                };
+                let command = Command::RespondQuestion {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    question_id: question_id.clone(),
+                    answer: answer.clone(),
+                };
+                session
+                    .validate_command(&command)
+                    .map_err(|error| self.core_error(error))?;
+                let control = lock(&state_handle).control_for(&turn_id);
+                if let Some(control) = control {
+                    return self
+                        .request_turn(control, |reply| TurnControl::AnswerQuestion {
+                            question_id,
+                            answer,
+                            reply,
+                        })
+                        .await;
+                }
+                let (state, answer_json) = match answer {
+                    Some(map) => (
+                        QuestionPromptState::Answered,
+                        serde_json::to_string(&map).ok(),
+                    ),
+                    None => (QuestionPromptState::Cancelled, None),
+                };
+                self.append_single_event(
+                    &thread_id,
+                    &state_handle,
+                    EventPayload::QuestionResolved {
+                        turn_id,
+                        item_id,
+                        question_id,
+                        state,
+                        answer_json,
                     },
                     true,
                 )
@@ -2264,6 +2381,21 @@ fn redact_block(redactor: &SecretRedactor, block: &Block) -> Block {
         Block::Text { text } => Block::Text {
             text: redactor.redact(text),
         },
+        Block::Attachment {
+            name,
+            mime_type,
+            uri,
+            size_bytes,
+        } => Block::Attachment {
+            name: redactor.redact(name),
+            mime_type: redactor.redact(mime_type),
+            uri: if uri.starts_with("data:") {
+                uri.clone()
+            } else {
+                redactor.redact(uri)
+            },
+            size_bytes: *size_bytes,
+        },
         Block::Thinking { text, redacted } => {
             let clean = redactor.redact(text);
             let changed = clean != *text;
@@ -2314,6 +2446,28 @@ fn redact_block(redactor: &SecretRedactor, block: &Block) -> Block {
             arguments_json: redactor.redact(arguments_json),
             sandbox_owner: *sandbox_owner,
             state: *state,
+        },
+        Block::QuestionPrompt {
+            question_id,
+            title,
+            fields,
+            answer_json,
+            state,
+        } => Block::QuestionPrompt {
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            title: redactor.redact(title),
+            fields: redact_question_fields(redactor, fields),
+            answer_json: answer_json.as_ref().map(|json| redactor.redact(json)),
+            state: *state,
+        },
+        Block::Notice {
+            kind,
+            message,
+            metadata_json,
+        } => Block::Notice {
+            kind: redactor.redact(kind),
+            message: redactor.redact(message),
+            metadata_json: metadata_json.as_ref().map(|json| redactor.redact(json)),
         },
         Block::RedactedOutput {
             summary,
@@ -2375,6 +2529,9 @@ fn redact_core_error(redactor: &SecretRedactor, error: &CoreError) -> CoreError 
         },
         CoreError::ApprovalNotFound { tool_call_id } => CoreError::ApprovalNotFound {
             tool_call_id: ToolCallId::new(redactor.redact(tool_call_id.as_str())),
+        },
+        CoreError::QuestionNotFound { question_id } => CoreError::QuestionNotFound {
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
         },
         CoreError::InvalidInput { reason } => CoreError::InvalidInput {
             reason: truncate_utf8(&redactor.redact(reason), MAX_ERROR_DETAIL_BYTES),
@@ -2529,6 +2686,32 @@ fn redact_event_payload(redactor: &SecretRedactor, payload: &EventPayload) -> Ev
             tool_call_id: ToolCallId::new(redactor.redact(tool_call_id.as_str())),
             decision: *decision,
         },
+        EventPayload::QuestionRequested {
+            turn_id,
+            item_id,
+            question_id,
+            title,
+            fields,
+        } => EventPayload::QuestionRequested {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            title: redactor.redact(title),
+            fields: redact_question_fields(redactor, fields),
+        },
+        EventPayload::QuestionResolved {
+            turn_id,
+            item_id,
+            question_id,
+            state,
+            answer_json,
+        } => EventPayload::QuestionResolved {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            state: *state,
+            answer_json: answer_json.as_ref().map(|json| redactor.redact(json)),
+        },
         EventPayload::UsageUpdated {
             turn_id,
             usage,
@@ -2543,6 +2726,69 @@ fn redact_event_payload(redactor: &SecretRedactor, payload: &EventPayload) -> Ev
             error: redact_core_error(redactor, error),
         },
     }
+}
+
+fn redact_question_fields(
+    redactor: &SecretRedactor,
+    fields: &[QuestionField],
+) -> Vec<QuestionField> {
+    fields
+        .iter()
+        .map(|field| QuestionField {
+            key: redactor.redact(&field.key),
+            title: field.title.as_ref().map(|value| redactor.redact(value)),
+            description: field
+                .description
+                .as_ref()
+                .map(|value| redactor.redact(value)),
+            kind: field.kind,
+            required: field.required,
+            options: field
+                .options
+                .iter()
+                .map(|option| QuestionOption {
+                    value: redactor.redact(&option.value),
+                    label: redactor.redact(&option.label),
+                    description: option
+                        .description
+                        .as_ref()
+                        .map(|value| redactor.redact(value)),
+                })
+                .collect(),
+            allow_custom: field.allow_custom,
+            placeholder: field
+                .placeholder
+                .as_ref()
+                .map(|value| redactor.redact(value)),
+            default_value: field.default_value.clone(),
+        })
+        .collect()
+}
+
+fn collect_opencode_cleanup_bindings(
+    store: &Store,
+    thread_id: &ThreadId,
+    out: &mut Vec<(Option<String>, String)>,
+) -> Result<(), RuntimeError> {
+    let bindings = store
+        .list_native_sessions_for_thread(thread_id)
+        .map_err(RuntimeError::store)?;
+    for (provider_id, native) in bindings {
+        if let Some(provider) = store
+            .get_provider(&provider_id)
+            .map_err(RuntimeError::store)?
+            && provider.instance.kind == ProviderKind::OpenCode
+        {
+            out.push((
+                provider
+                    .instance
+                    .endpoint
+                    .filter(|endpoint| !endpoint.is_empty()),
+                native.session_id,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

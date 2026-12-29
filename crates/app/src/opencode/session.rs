@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 
-use super::client::{OpenCodeClient, SessionInfo, model_json};
-use super::{ModelSelection, OpenCodeError};
+use super::client::{OpenCodeClient, SessionInfo, model_json, validate_mcp_server_name};
+use super::{McpServerConfig, ModelSelection, OpenCodeError};
 use crate::store::NativeSession;
 
 const WORKSPACE_CHANGED: &str = "The agent's workspace changed, so a new OpenCode session was \
@@ -43,28 +43,34 @@ pub(crate) struct SessionSettings<'a> {
     pub(crate) title: &'a str,
     pub(crate) instructions: &'a str,
     pub(crate) model: &'a ModelSelection,
+    pub(crate) mcp_servers: &'a [(String, McpServerConfig)],
 }
 
-/// The session to prompt, and a notice when earlier context was lost.
+/// The session to prompt, registered MCP server names, and a notice when earlier context was lost.
 pub(crate) struct EnsuredSession {
     pub(crate) session_id: String,
+    pub(crate) mcp_server_names: Vec<String>,
     pub(crate) notice: Option<&'static str>,
 }
 
 /// Reuses the thread's session when it still exists for the same workspace,
-/// otherwise creates one.
+/// otherwise creates one. Registers configured MCP servers and grants only
+/// their validated tool namespaces.
 pub(crate) async fn ensure_session(
     client: &OpenCodeClient,
     existing: Option<&NativeSession>,
     settings: &SessionSettings<'_>,
 ) -> Result<EnsuredSession, OpenCodeError> {
+    let mcp_server_names = register_mcp_servers(client, settings).await?;
+    let permissions = permission_rules_for(&mcp_server_names);
     let notice = match existing {
         Some(native) if native.workspace_root != settings.workspace_root => Some(WORKSPACE_CHANGED),
         Some(native) => match client.session(&native.session_id).await? {
             Some(info) => {
-                resume(client, &native.session_id, &info, settings).await?;
+                resume(client, &native.session_id, &info, settings, permissions).await?;
                 return Ok(EnsuredSession {
                     session_id: native.session_id.clone(),
+                    mcp_server_names,
                     notice: None,
                 });
             }
@@ -76,13 +82,32 @@ pub(crate) async fn ensure_session(
         "title": settings.title,
         "location": { "directory": settings.workspace_root },
         "model": model_json(settings.model),
-        "permissions": permission_rules(),
+        "permissions": permissions,
     });
     let session_id = client.create_session(&body).await?;
     client
         .set_instructions(&session_id, settings.instructions)
         .await?;
-    Ok(EnsuredSession { session_id, notice })
+    Ok(EnsuredSession {
+        session_id,
+        mcp_server_names,
+        notice,
+    })
+}
+
+async fn register_mcp_servers(
+    client: &OpenCodeClient,
+    settings: &SessionSettings<'_>,
+) -> Result<Vec<String>, OpenCodeError> {
+    let mut names = Vec::with_capacity(settings.mcp_servers.len());
+    let location = (!settings.workspace_root.is_empty()).then_some(settings.workspace_root);
+    for (name, config) in settings.mcp_servers {
+        let valid = validate_mcp_server_name(name)?.to_owned();
+        client.put_mcp_server(&valid, location, config).await?;
+        client.connect_mcp_server(&valid, location).await?;
+        names.push(valid);
+    }
+    Ok(names)
 }
 
 /// Stops leftover work and queued input from earlier turns, then applies the
@@ -92,13 +117,14 @@ async fn resume(
     session_id: &str,
     info: &SessionInfo,
     settings: &SessionSettings<'_>,
+    permissions: Value,
 ) -> Result<(), OpenCodeError> {
     client.interrupt(session_id).await?;
     for inbox_id in client.inbox(session_id).await? {
         client.cancel_inbox(session_id, &inbox_id).await?;
     }
     client
-        .update_session(session_id, settings.title, permission_rules())
+        .update_session(session_id, settings.title, permissions)
         .await?;
     if info.model.as_ref() != Some(settings.model) {
         client.switch_model(session_id, settings.model).await?;
@@ -108,11 +134,21 @@ async fn resume(
         .await
 }
 
-fn permission_rules() -> Value {
-    SUPERVISED_RULES
+pub(crate) fn permission_rules_for(allowed_mcp_servers: &[String]) -> Value {
+    let mut rules: Vec<Value> = SUPERVISED_RULES
         .iter()
         .map(|(action, resource, effect)| {
             json!({ "action": action, "resource": resource, "effect": effect })
         })
-        .collect()
+        .collect();
+    for server in allowed_mcp_servers {
+        if let Ok(valid) = validate_mcp_server_name(server) {
+            rules.push(json!({
+                "action": format!("{valid}_*"),
+                "resource": "*",
+                "effect": "allow"
+            }));
+        }
+    }
+    Value::Array(rules)
 }

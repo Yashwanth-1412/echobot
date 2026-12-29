@@ -7,16 +7,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use app::chat_model::{OpenAiCompatChatModel, OpenAiCompatConfig};
-use app::opencode::OpenCodeOptions;
+use app::opencode::{
+    McpServerConfig, McpServerStatus, OpenCodeOptions, build_server_env, validate_attachment_uri,
+};
 use app::runtime::{EventBatch, RuntimeConfig, RuntimeHandle, ThreadSubscription};
 use app::secrets::MemorySecretStore;
 use app::store::{AgentSpec, NativeSession, Store};
 use core::protocol::{
     AgentId, ApprovalDecisionKind, ApprovalPromptState, Block, Capabilities, Command, Cursor,
     Event, EventPayload, ItemKind, ModelRef, ProviderInstance, ProviderInstanceId, ProviderKind,
-    SessionStatus, ThreadId, ToolCallId, TurnId, TurnTerminalStatus,
+    QuestionId, QuestionPromptState, SessionStatus, ThreadId, ToolCallId, TurnId,
+    TurnTerminalStatus,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
@@ -100,19 +104,46 @@ struct MockSignals {
     prompts: watch::Receiver<u64>,
     interrupts: watch::Receiver<u64>,
     permission_replies: watch::Receiver<u64>,
+    form_replies: watch::Receiver<u64>,
     form_cancels: watch::Receiver<u64>,
     session_creates: watch::Receiver<u64>,
+    session_deletes: watch::Receiver<u64>,
+}
+
+struct MockConfig {
+    info_status: u16,
+    info_version: String,
+    health_version: String,
+    fail_prompts_remaining: u32,
+    reject_image_name: Option<String>,
+    support_fork_delete: bool,
+}
+
+impl Default for MockConfig {
+    fn default() -> Self {
+        Self {
+            info_status: 200,
+            info_version: "2.6.7".to_owned(),
+            health_version: "2.6.7".to_owned(),
+            fail_prompts_remaining: 0,
+            reject_image_name: None,
+            support_fork_delete: true,
+        }
+    }
 }
 
 struct MockState {
     requests: Mutex<Vec<HttpRequest>>,
+    config: Mutex<MockConfig>,
     events: broadcast::Sender<Value>,
     next_event: AtomicU64,
     prompt_count: watch::Sender<u64>,
     interrupt_count: watch::Sender<u64>,
     permission_reply_count: watch::Sender<u64>,
+    form_reply_count: watch::Sender<u64>,
     form_cancel_count: watch::Sender<u64>,
     session_create_count: watch::Sender<u64>,
+    session_delete_count: watch::Sender<u64>,
     expected_authorization: String,
 }
 
@@ -153,23 +184,32 @@ impl Drop for MockOpenCode {
 
 impl MockOpenCode {
     async fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_with_config(MockConfig::default()).await
+    }
+
+    async fn start_with_config(config: MockConfig) -> Result<Self, Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (events, _) = broadcast::channel(256);
         let (prompt_tx, prompt_rx) = watch::channel(0);
         let (interrupt_tx, interrupt_rx) = watch::channel(0);
         let (permission_tx, permission_rx) = watch::channel(0);
+        let (form_reply_tx, form_reply_rx) = watch::channel(0);
         let (form_tx, form_rx) = watch::channel(0);
         let (session_tx, session_rx) = watch::channel(0);
+        let (delete_tx, delete_rx) = watch::channel(0);
         let state = Arc::new(MockState {
             requests: Mutex::new(Vec::new()),
+            config: Mutex::new(config),
             events,
             next_event: AtomicU64::new(0),
             prompt_count: prompt_tx,
             interrupt_count: interrupt_tx,
             permission_reply_count: permission_tx,
+            form_reply_count: form_reply_tx,
             form_cancel_count: form_tx,
             session_create_count: session_tx,
+            session_delete_count: delete_tx,
             expected_authorization: format!(
                 "Basic {}",
                 base64(format!("opencode:{PASSWORD}").as_bytes())
@@ -194,11 +234,25 @@ impl MockOpenCode {
                 prompts: prompt_rx,
                 interrupts: interrupt_rx,
                 permission_replies: permission_rx,
+                form_replies: form_reply_rx,
                 form_cancels: form_rx,
                 session_creates: session_rx,
+                session_deletes: delete_rx,
             },
             task,
         })
+    }
+
+    fn signals(&self) -> MockSignals {
+        MockSignals {
+            prompts: self.signals.prompts.clone(),
+            interrupts: self.signals.interrupts.clone(),
+            permission_replies: self.signals.permission_replies.clone(),
+            form_replies: self.signals.form_replies.clone(),
+            form_cancels: self.signals.form_cancels.clone(),
+            session_creates: self.signals.session_creates.clone(),
+            session_deletes: self.signals.session_deletes.clone(),
+        }
     }
 
     fn emit(&self, kind: &str, data: Value) {
@@ -235,10 +289,100 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<MockState>) -> io::
 }
 
 fn route(request: &HttpRequest, state: &MockState) -> (u16, Option<String>) {
-    let path = request.path.as_str();
+    let raw_path = request.path.as_str();
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
     let method = request.method.as_str();
+    if method == "GET" && path == "/api/info" {
+        let cfg = lock(&state.config);
+        if cfg.info_status != 200 {
+            return (
+                cfg.info_status,
+                Some(json!({ "_tag": "NotFound", "message": "no info" }).to_string()),
+            );
+        }
+        return (
+            200,
+            Some(json!({ "version": cfg.info_version, "pid": 42 }).to_string()),
+        );
+    }
+    if method == "GET" && path == "/global/health" {
+        let version = lock(&state.config).health_version.clone();
+        return (
+            200,
+            Some(json!({ "healthy": true, "version": version }).to_string()),
+        );
+    }
+    if method == "POST" && path == "/api/session/ses_mock/prompt" {
+        let mut cfg = lock(&state.config);
+        if cfg.fail_prompts_remaining > 0 {
+            cfg.fail_prompts_remaining -= 1;
+            return (
+                503,
+                Some(json!({ "_tag": "ServiceUnavailable", "message": "try again" }).to_string()),
+            );
+        }
+        if let Some(bad_name) = cfg.reject_image_name.clone()
+            && request.body.contains(&bad_name)
+        {
+            return (
+                400,
+                Some(
+                    json!({
+                        "_tag": "InvalidRequestError",
+                        "message": format!("Image could not be decoded: {bad_name}")
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+        drop(cfg);
+        state.prompt_count.send_modify(|count| {
+            *count = count.saturating_add(1);
+        });
+        let next = *state.prompt_count.borrow();
+        return (
+            200,
+            Some(
+                json!({
+                    "data": {
+                        "id": format!("msg_inbox_{next}"),
+                        "sessionID": SESSION_ID,
+                        "time": { "created": 1 },
+                        "type": "user",
+                        "payload": { "text": "prompt" },
+                        "delivery": "steer"
+                    }
+                })
+                .to_string(),
+            ),
+        );
+    }
+    if method == "POST" && path == "/api/session/ses_mock/fork" {
+        let supported = lock(&state.config).support_fork_delete;
+        if !supported {
+            return (
+                404,
+                Some(json!({ "_tag": "NotFound", "message": "not found" }).to_string()),
+            );
+        }
+        return (
+            200,
+            Some(json!({ "data": { "id": "ses_forked" } }).to_string()),
+        );
+    }
+    if method == "DELETE" && (path == "/api/session/ses_mock" || path == "/api/session/ses_forked")
+    {
+        let supported = lock(&state.config).support_fork_delete;
+        if !supported {
+            return (
+                404,
+                Some(json!({ "_tag": "NotFound", "message": "not found" }).to_string()),
+            );
+        }
+        MockState::bump(&state.session_delete_count);
+        return (204, None);
+    }
     let response = match (method, path) {
-        ("GET", "/api/info") => Some(json!({ "version": "2.6.7", "pid": 42 }).to_string()),
         ("GET", "/api/model") => Some(
             json!({
                 "location": { "directory": "/tmp" },
@@ -248,12 +392,85 @@ fn route(request: &HttpRequest, state: &MockState) -> (u16, Option<String>) {
                     "providerID": "opencode",
                     "type": "chat",
                     "name": "Mock Model",
+                    "family": "mock",
+                    "status": "active",
                     "enabled": true,
-                    "limit": { "context": 128000, "output": 8192 }
+                    "variants": [{ "id": "high" }, { "id": "low" }],
+                    "experimental": { "defaultVariant": "high" },
+                    "cost": [{ "input": 0.0, "output": 0.0, "cache": { "read": 0.0, "write": 0.0 } }],
+                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
+                    "limit": { "context": 128000, "input": 120000, "output": 8192 },
+                    "headers": { "Authorization": "Bearer secret-do-not-read" }
                 }]
             })
             .to_string(),
         ),
+        ("GET", "/api/model/default") => Some(
+            json!({
+                "location": { "directory": "/tmp" },
+                "data": { "providerID": "opencode", "id": "mock-model" }
+            })
+            .to_string(),
+        ),
+        ("GET", "/api/provider") => Some(
+            json!({
+                "location": { "directory": "/tmp" },
+                "data": [{
+                    "id": "opencode",
+                    "name": "OpenCode Zen",
+                    "activation": "enabled",
+                    "integrationID": "opencode"
+                }]
+            })
+            .to_string(),
+        ),
+        ("GET", "/api/experimental/usage/limits") => Some(
+            json!({
+                "location": { "directory": "/tmp" },
+                "data": {
+                    "workspace": {
+                        "id": "ws_1",
+                        "name": "Local WS",
+                        "usageURL": "https://opencode.ai/usage"
+                    },
+                    "go": {
+                        "rolling": { "percent": 12.5, "limited": false, "resetsAt": 1900000000000.0 },
+                        "weekly": { "percent": 40.0, "limited": false, "resetsAt": 1900000000000.0 },
+                        "monthly": { "percent": 55.0, "limited": false, "resetsAt": 1900000000000.0 }
+                    },
+                    "budgets": [{
+                        "id": "b1",
+                        "limit": 50.0,
+                        "spent": 10.0,
+                        "scope": "combined",
+                        "per": "set",
+                        "coverage": "models",
+                        "models": [{ "providerID": "opencode", "modelID": "mock-model", "name": "Mock" }],
+                        "shared": true,
+                        "resetsAt": 1900000000000.0
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+        ("GET", "/api/mcp") => Some(
+            json!({
+                "location": { "directory": "/workspace/mock" },
+                "data": [{
+                    "name": "orch",
+                    "status": { "status": "connected" },
+                    "title": "Orchestration"
+                }]
+            })
+            .to_string(),
+        ),
+        ("PUT" | "DELETE", p) if p.starts_with("/api/experimental/mcp/") => None,
+        ("POST", p)
+            if p.starts_with("/api/experimental/mcp/")
+                && (p.ends_with("/connect") || p.ends_with("/disconnect")) =>
+        {
+            None
+        }
         ("POST", "/api/session") => {
             MockState::bump(&state.session_create_count);
             Some(
@@ -293,27 +510,26 @@ fn route(request: &HttpRequest, state: &MockState) -> (u16, Option<String>) {
             MockState::bump(&state.interrupt_count);
             Some(json!({ "interrupted": true }).to_string())
         }
-        ("POST", "/api/session/ses_mock/prompt") => {
-            state.prompt_count.send_modify(|count| {
-                *count = count.saturating_add(1);
-            });
-            let next = *state.prompt_count.borrow();
-            Some(
-                json!({
-                    "data": {
-                        "id": format!("msg_inbox_{next}"),
-                        "sessionID": SESSION_ID,
-                        "time": { "created": 1 },
-                        "type": "user",
-                        "payload": { "text": "prompt" },
-                        "delivery": "steer"
-                    }
-                })
-                .to_string(),
-            )
-        }
+        ("POST", "/api/session/ses_mock/revert/stage") => Some(
+            json!({ "data": { "messageID": "msg_a1" } }).to_string(),
+        ),
+        ("POST", "/api/session/ses_mock/revert/commit") => None,
+        ("DELETE", "/api/session/ses_mock/revert") => None,
+        ("GET", "/api/session/ses_mock/message") => Some(
+            json!({
+                "data": [{ "id": "msg_a1", "role": "assistant" }],
+                "cursor": { "previous": null, "next": "cur_2" }
+            })
+            .to_string(),
+        ),
         ("POST", path) if path.starts_with("/api/session/ses_mock/permission/") => {
             MockState::bump(&state.permission_reply_count);
+            None
+        }
+        ("POST", path)
+            if path.starts_with("/api/session/ses_mock/form/") && path.ends_with("/reply") =>
+        {
+            MockState::bump(&state.form_reply_count);
             None
         }
         ("DELETE", path) if path.starts_with("/api/session/ses_mock/form/") => {
@@ -559,6 +775,40 @@ async fn collect_until_approval(
     }
 }
 
+async fn collect_until_question(
+    subscription: &mut ThreadSubscription,
+    turn_id: &TurnId,
+    timeout: Duration,
+) -> Result<(Vec<Event>, QuestionId), Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut events = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(fail("timed out waiting for question request"));
+        }
+        let batch: EventBatch = match tokio::time::timeout(remaining, subscription.recv()).await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return Err(fail("subscription closed while waiting for question")),
+            Err(_) => return Err(fail("timed out waiting for question batch")),
+        };
+        for event in batch.events {
+            let question_id = match &event.payload {
+                EventPayload::QuestionRequested {
+                    turn_id: requested,
+                    question_id,
+                    ..
+                } if requested == turn_id => Some(question_id.clone()),
+                _ => None,
+            };
+            events.push(event);
+            if let Some(question_id) = question_id {
+                return Ok((events, question_id));
+            }
+        }
+    }
+}
+
 fn assistant_text(blocks: &[Block]) -> String {
     blocks
         .iter()
@@ -636,13 +886,7 @@ async_test!(opencode_models_session_reuse_resume_and_redaction, {
     let secrets = Arc::new(MemorySecretStore::new());
     let runtime = setup_runtime(Store::open(&db_path)?, Arc::clone(&secrets))?;
     let (_, thread_id, model) = seed_provider(&runtime, &mock).await?;
-    let mut mock_signals = MockSignals {
-        prompts: mock.signals.prompts.clone(),
-        interrupts: mock.signals.interrupts.clone(),
-        permission_replies: mock.signals.permission_replies.clone(),
-        form_cancels: mock.signals.form_cancels.clone(),
-        session_creates: mock.signals.session_creates.clone(),
-    };
+    let mut mock_signals = mock.signals();
 
     let models = runtime.list_models(&model.provider).await?;
     assert_eq!(models.len(), 1);
@@ -785,6 +1029,10 @@ async_test!(opencode_models_session_reuse_resume_and_redaction, {
         NativeSession {
             session_id: SESSION_ID.to_owned(),
             workspace_root: "/workspace/mock".to_owned(),
+            parent_session_id: None,
+            last_message_id: Some("msg_a1".to_owned()),
+            mcp_servers: Vec::new(),
+            server_version: Some("2.6.7".to_owned()),
         }
     );
     let requests = mock.requests();
@@ -866,13 +1114,7 @@ async_test!(opencode_tool_approval_and_form_cancel_flow, {
     let secrets = Arc::new(MemorySecretStore::new());
     let runtime = setup_runtime(Store::open_in_memory()?, Arc::clone(&secrets))?;
     let (_, thread_id, _) = seed_provider(&runtime, &mock).await?;
-    let mut signals = MockSignals {
-        prompts: mock.signals.prompts.clone(),
-        interrupts: mock.signals.interrupts.clone(),
-        permission_replies: mock.signals.permission_replies.clone(),
-        form_cancels: mock.signals.form_cancels.clone(),
-        session_creates: mock.signals.session_creates.clone(),
-    };
+    let mut signals = mock.signals();
     let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
     let turn_id = TurnId::new("turn-tools");
     runtime
@@ -1060,19 +1302,31 @@ async_test!(opencode_tool_approval_and_form_cancel_flow, {
             }
         }),
     );
-    wait_count(&mut signals.form_cancels, 1, "form cancel").await?;
-    let form_delete = mock
+    let (_q_events, question_id) =
+        collect_until_question(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+    let mut answer = BTreeMap::new();
+    answer.insert("q0".to_owned(), json!("blue"));
+    runtime
+        .send_command(Command::RespondQuestion {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            question_id,
+            answer: Some(answer),
+        })
+        .await?;
+    wait_count(&mut signals.form_replies, 1, "form reply").await?;
+    let form_reply = mock
         .requests()
         .into_iter()
         .find(|request| {
-            request.method == "DELETE"
-                && request.path.starts_with("/api/session/ses_mock/form/frm_1")
+            request.method == "POST" && request.path == "/api/session/ses_mock/form/frm_1/reply"
         })
-        .ok_or_else(|| fail("missing form cancel request"))?;
-    assert!(form_delete.path.contains("message="));
+        .ok_or_else(|| fail("missing form reply request"))?;
+    let form_reply_json: Value = serde_json::from_str(&form_reply.body)?;
+    assert_eq!(form_reply_json, json!({ "answer": { "q0": "blue" } }));
     mock.emit(
-        "form.cancelled",
-        json!({ "id": "frm_1", "sessionID": SESSION_ID }),
+        "form.replied",
+        json!({ "id": "frm_1", "sessionID": SESSION_ID, "answer": { "q0": "blue" } }),
     );
     mock.emit(
         "session.step.ended",
@@ -1130,18 +1384,24 @@ async_test!(opencode_tool_approval_and_form_cancel_flow, {
     assert!(!tool_results[0].0);
     assert!(tool_results[0].1.contains("FIRST"));
     assert!(tool_results[1].0);
-    let has_form_error = session
+    let question_state = session
         .turns
         .iter()
         .flat_map(|turn| &turn.items)
         .flat_map(|item| &item.blocks)
-        .any(|block| {
-            matches!(
-                block,
-                Block::Error { message, .. } if message.contains("interactive question")
-            )
+        .find_map(|block| match block {
+            Block::QuestionPrompt {
+                state, answer_json, ..
+            } => Some((*state, answer_json.clone())),
+            _ => None,
         });
-    assert!(has_form_error);
+    assert_eq!(
+        question_state,
+        Some((
+            QuestionPromptState::Answered,
+            Some(r#"{"q0":"blue"}"#.to_owned())
+        ))
+    );
     runtime.shutdown().await?;
     Ok(())
 });
@@ -1151,13 +1411,7 @@ async_test!(opencode_steer_and_interrupt_control_the_running_turn, {
     let secrets = Arc::new(MemorySecretStore::new());
     let runtime = setup_runtime(Store::open_in_memory()?, Arc::clone(&secrets))?;
     let (_, thread_id, _) = seed_provider(&runtime, &mock).await?;
-    let mut signals = MockSignals {
-        prompts: mock.signals.prompts.clone(),
-        interrupts: mock.signals.interrupts.clone(),
-        permission_replies: mock.signals.permission_replies.clone(),
-        form_cancels: mock.signals.form_cancels.clone(),
-        session_creates: mock.signals.session_creates.clone(),
-    };
+    let mut signals = mock.signals();
     let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
 
     let turn_one = TurnId::new("turn-steer");
@@ -1307,6 +1561,9 @@ import base64, http.server, json, os, sys
 
 METADATA_PATH = __METADATA_PATH__
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode v2.6.7", flush=True)
+    sys.exit(0)
 password = os.environ.get("OPENCODE_PASSWORD", "")
 metadata = {
     "args": args,
@@ -1412,4 +1669,420 @@ server.serve_forever()
         );
         Ok(())
     })
+}
+
+async_test!(opencode_mcp_registration_and_permission_rules, {
+    let mock = MockOpenCode::start().await?;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let chat_model = OpenAiCompatChatModel::new(OpenAiCompatConfig::default())?;
+    let runtime = RuntimeHandle::with_opencode_options(
+        Store::open_in_memory()?,
+        secrets,
+        Arc::new(chat_model),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+        OpenCodeOptions {
+            mcp_servers: vec![(
+                "orch".to_owned(),
+                McpServerConfig::Remote {
+                    url: "http://127.0.0.1:4321/mcp".to_owned(),
+                    headers: BTreeMap::new(),
+                    oauth_disabled: true,
+                    disabled: false,
+                },
+            )],
+            ..OpenCodeOptions::default()
+        },
+    );
+    let (_, thread_id, model) = seed_provider(&runtime, &mock).await?;
+    let mut signals = mock.signals();
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+    let turn_id = TurnId::new("turn-mcp");
+    runtime
+        .start_turn(
+            &thread_id,
+            turn_id.clone(),
+            vec![Block::Text {
+                text: "Coordinate".to_owned(),
+            }],
+        )
+        .await?;
+    wait_count(&mut signals.prompts, 1, "prompt").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mock.emit(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_inbox_1", "item": { "type": "user", "payload": { "text": "Coordinate" }, "delivery": "steer" } }),
+    );
+    mock.emit("session.execution.started", json!({}));
+    mock.emit(
+        "session.inbox.delivered",
+        json!({ "inboxID": "msg_inbox_1" }),
+    );
+    mock.emit("session.execution.succeeded", json!({}));
+    let _ = collect_until_terminal(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+
+    let listed = runtime
+        .list_opencode_mcp_servers(&model.provider, Some("/workspace/mock"))
+        .await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "orch");
+    assert_eq!(listed[0].status, McpServerStatus::Connected);
+
+    runtime
+        .remove_opencode_mcp_server(&model.provider, "orch", Some("/workspace/mock"))
+        .await?;
+
+    let requests = mock.requests();
+    assert!(requests.iter().any(|req| {
+        req.method == "PUT"
+            && req.path == "/api/experimental/mcp/orch?location[directory]=%2Fworkspace%2Fmock"
+            && req.body.contains("\"oauth\":false")
+    }));
+    assert!(requests.iter().any(|req| {
+        req.method == "POST"
+            && req
+                .path
+                .starts_with("/api/experimental/mcp/orch/connect?location[directory]=")
+    }));
+    assert!(requests.iter().any(|req| {
+        req.method == "DELETE"
+            && req
+                .path
+                .starts_with("/api/experimental/mcp/orch?location[directory]=")
+    }));
+    let session_create = requests
+        .iter()
+        .find(|req| req.method == "POST" && req.path == "/api/session")
+        .ok_or_else(|| fail("missing session create"))?;
+    let body: Value = serde_json::from_str(&session_create.body)?;
+    let rules = body["permissions"]
+        .as_array()
+        .ok_or_else(|| fail("missing permissions array"))?;
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "orch_*" && r["effect"] == "allow")
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "execute" && r["effect"] == "deny")
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "subagent" && r["effect"] == "deny")
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "automation_*" && r["effect"] == "deny")
+    );
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+async_test!(opencode_attachments_validation_and_undecodable_retry, {
+    assert!(validate_attachment_uri("data:image/png;base64,iVBORw==", "image/png", 4).is_ok());
+    assert!(validate_attachment_uri("file:///workspace/ok/cat.png", "image/png", 10).is_ok());
+    assert!(validate_attachment_uri("file:///home/u/.ssh/id_rsa", "text/plain", 10).is_err());
+    assert!(validate_attachment_uri("file:///workspace/../.env", "text/plain", 10).is_err());
+    assert!(validate_attachment_uri("data:text/html;base64,PHNjcmlwdD4=", "text/html", 8).is_err());
+
+    let mock = MockOpenCode::start_with_config(MockConfig {
+        reject_image_name: Some("bad.png".to_owned()),
+        ..MockConfig::default()
+    })
+    .await?;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let chat_model = OpenAiCompatChatModel::new(OpenAiCompatConfig::default())?;
+    let runtime = RuntimeHandle::with_opencode_options(
+        Store::open_in_memory()?,
+        secrets,
+        Arc::new(chat_model),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+        OpenCodeOptions {
+            retry_base_delay: Duration::from_millis(10),
+            ..OpenCodeOptions::default()
+        },
+    );
+    let (_, thread_id, _) = seed_provider(&runtime, &mock).await?;
+    let mut signals = mock.signals();
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+    let turn_id = TurnId::new("turn-attach");
+    runtime
+        .start_turn(
+            &thread_id,
+            turn_id.clone(),
+            vec![
+                Block::Text {
+                    text: "Inspect image".to_owned(),
+                },
+                Block::Attachment {
+                    name: "bad.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    uri: "data:image/png;base64,AAAA".to_owned(),
+                    size_bytes: 3,
+                },
+            ],
+        )
+        .await?;
+    wait_count(&mut signals.prompts, 1, "prompt after skipping bad image").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mock.emit(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_inbox_1", "item": { "type": "user", "payload": { "text": "Inspect image" }, "delivery": "steer" } }),
+    );
+    mock.emit("session.execution.started", json!({}));
+    mock.emit(
+        "session.inbox.delivered",
+        json!({ "inboxID": "msg_inbox_1" }),
+    );
+    mock.emit("session.execution.succeeded", json!({}));
+    let events =
+        collect_until_terminal(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+    assert!(events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ItemCompleted {
+            kind: ItemKind::Notice,
+            blocks,
+            ..
+        } if blocks.iter().any(|b| matches!(b, Block::Notice { kind, .. } if kind == "attachment_skipped"))
+    )));
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+async_test!(opencode_prompt_idempotency_and_transient_retry, {
+    let mock = MockOpenCode::start_with_config(MockConfig {
+        fail_prompts_remaining: 1,
+        ..MockConfig::default()
+    })
+    .await?;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let chat_model = OpenAiCompatChatModel::new(OpenAiCompatConfig::default())?;
+    let runtime = RuntimeHandle::with_opencode_options(
+        Store::open_in_memory()?,
+        secrets,
+        Arc::new(chat_model),
+        RuntimeConfig::new().with_delta_coalesce_window(Duration::from_millis(16)),
+        OpenCodeOptions {
+            max_prompt_retries: 2,
+            retry_base_delay: Duration::from_millis(10),
+            ..OpenCodeOptions::default()
+        },
+    );
+    let (_, thread_id, _) = seed_provider(&runtime, &mock).await?;
+    let mut signals = mock.signals();
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+    let turn_id = TurnId::new("turn-retry-ok");
+    runtime
+        .start_turn(
+            &thread_id,
+            turn_id.clone(),
+            vec![Block::Text {
+                text: "Hello retry".to_owned(),
+            }],
+        )
+        .await?;
+    wait_count(&mut signals.prompts, 1, "retried prompt").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mock.emit(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_inbox_1", "item": { "type": "user", "payload": { "text": "Hello retry" }, "delivery": "steer" } }),
+    );
+    mock.emit("session.execution.started", json!({}));
+    mock.emit(
+        "session.inbox.delivered",
+        json!({ "inboxID": "msg_inbox_1" }),
+    );
+    mock.emit("session.execution.succeeded", json!({}));
+    let _ = collect_until_terminal(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+
+    let prompts: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|req| req.method == "POST" && req.path == "/api/session/ses_mock/prompt")
+        .filter_map(|req| serde_json::from_str(&req.body).ok())
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["id"], prompts[1]["id"]);
+    assert_eq!(prompts[0]["id"], "msg_turn-retry-ok");
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+async_test!(opencode_session_fork_revert_history_and_delete_cleanup, {
+    let mock = MockOpenCode::start().await?;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let runtime = setup_runtime(Store::open_in_memory()?, Arc::clone(&secrets))?;
+    let (_, thread_id, model) = seed_provider(&runtime, &mock).await?;
+    let mut signals = mock.signals();
+    let (_, mut subscription) = runtime.open_thread(&thread_id, Cursor::ZERO)?;
+    let turn_id = TurnId::new("turn-ops");
+    runtime
+        .start_turn(
+            &thread_id,
+            turn_id.clone(),
+            vec![Block::Text {
+                text: "Ops".to_owned(),
+            }],
+        )
+        .await?;
+    wait_count(&mut signals.prompts, 1, "prompt").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mock.emit(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_inbox_1", "item": { "type": "user", "payload": { "text": "Ops" }, "delivery": "steer" } }),
+    );
+    mock.emit("session.execution.started", json!({}));
+    mock.emit(
+        "session.inbox.delivered",
+        json!({ "inboxID": "msg_inbox_1" }),
+    );
+    mock.emit("session.execution.succeeded", json!({}));
+    let _ = collect_until_terminal(&mut subscription, &turn_id, Duration::from_secs(5)).await?;
+
+    let staged = runtime
+        .stage_opencode_revert(&thread_id, &model.provider, "msg_a1", None)
+        .await?;
+    assert_eq!(staged["messageID"], "msg_a1");
+    runtime
+        .commit_opencode_revert(&thread_id, &model.provider)
+        .await?;
+    runtime
+        .clear_opencode_revert(&thread_id, &model.provider)
+        .await?;
+    let page = runtime
+        .list_opencode_messages(&thread_id, &model.provider, Some(10), Some("asc"), None)
+        .await?;
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.next_cursor.as_deref(), Some("cur_2"));
+
+    let forked = runtime
+        .fork_opencode_session(&thread_id, &model.provider, Some("msg_a1"))
+        .await?;
+    assert_eq!(forked.session_id, "ses_forked");
+    assert_eq!(forked.parent_session_id.as_deref(), Some(SESSION_ID));
+
+    assert!(runtime.delete_thread(&thread_id)?);
+    wait_count(&mut signals.session_deletes, 1, "remote session delete").await?;
+    runtime.shutdown().await?;
+    Ok(())
+});
+
+async_test!(opencode_catalog_usage_limits_and_health_fallback, {
+    let mock = MockOpenCode::start_with_config(MockConfig {
+        info_status: 404,
+        health_version: "2.6.7".to_owned(),
+        ..MockConfig::default()
+    })
+    .await?;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let runtime = setup_runtime(Store::open_in_memory()?, Arc::clone(&secrets))?;
+    let (_, _, model) = seed_provider(&runtime, &mock).await?;
+
+    let catalog = runtime
+        .opencode_catalog(&model.provider, Some("/workspace/mock"))
+        .await?;
+    assert_eq!(
+        catalog.default_model_id.as_deref(),
+        Some("opencode/mock-model")
+    );
+    assert_eq!(catalog.providers.len(), 1);
+    assert_eq!(catalog.providers[0].name, "OpenCode Zen");
+    assert_eq!(catalog.models.len(), 1);
+    let m = &catalog.models[0];
+    assert_eq!(m.provider_name.as_deref(), Some("OpenCode Zen"));
+    assert_eq!(m.variants, vec!["high", "low"]);
+    assert_eq!(m.default_variant.as_deref(), Some("high"));
+    assert_eq!(m.context_limit, Some(128000));
+    assert!(m.is_free);
+    assert!(m.supports_tools);
+    let catalog_json = serde_json::to_string(&catalog)?;
+    assert!(!catalog_json.contains("secret-do-not-read"));
+
+    let limits = runtime
+        .opencode_usage_limits(&model.provider, Some("/workspace/mock"))
+        .await?
+        .ok_or_else(|| fail("missing usage limits"))?;
+    assert_eq!(limits.workspace_id, "ws_1");
+    assert_eq!(limits.go_rolling.map(|m| m.percent), Some(12.5));
+    assert_eq!(limits.budgets.len(), 1);
+    runtime.shutdown().await?;
+
+    let v1_mock = MockOpenCode::start_with_config(MockConfig {
+        info_status: 404,
+        health_version: "1.9.0".to_owned(),
+        ..MockConfig::default()
+    })
+    .await?;
+    let v1_runtime = setup_runtime(Store::open_in_memory()?, Arc::new(MemorySecretStore::new()))?;
+    let v1_provider = ProviderInstanceId::new("opencode-v1");
+    v1_runtime.upsert_provider(&ProviderInstance {
+        id: v1_provider.clone(),
+        kind: ProviderKind::OpenCode,
+        display_name: "Old OpenCode".to_owned(),
+        endpoint: Some(v1_mock.endpoint.clone()),
+    })?;
+    v1_runtime.set_provider_secret(&v1_provider, PASSWORD)?;
+    let err = v1_runtime.list_models(&v1_provider).await;
+    assert!(err.is_err(), "OpenCode 1.x server must be rejected");
+    v1_runtime.shutdown().await?;
+    Ok(())
+});
+
+#[test]
+fn opencode_server_env_overrides_preserve_user_config() -> TestResult {
+    let options = OpenCodeOptions::default();
+    let (env, removed) = build_server_env(Some(r#"{"theme":"dark"}"#), "pw123", &options);
+    assert_eq!(
+        removed,
+        vec![std::ffi::OsString::from("OPENCODE_SERVER_PASSWORD")]
+    );
+    let map: BTreeMap<String, String> = env
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        map.get("OPENCODE_PASSWORD").map(String::as_str),
+        Some("pw123")
+    );
+    assert_eq!(
+        map.get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")
+            .map(String::as_str),
+        Some("1")
+    );
+    let merged: Value = serde_json::from_str(
+        map.get("OPENCODE_CONFIG_CONTENT")
+            .ok_or("missing config content")?,
+    )?;
+    assert_eq!(merged["theme"], "dark");
+    assert_eq!(merged["compaction"]["background"], false);
+
+    let (env_invalid, _) = build_server_env(Some("not-json{"), "pw123", &options);
+    assert!(
+        !env_invalid
+            .iter()
+            .any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT"),
+        "invalid user config must not be clobbered"
+    );
+
+    let (env_opt_in, _) = build_server_env(
+        Some(r#"{"compaction":{"background":true}}"#),
+        "pw123",
+        &options,
+    );
+    let opt_in_val = env_opt_in
+        .iter()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .ok_or("missing config content")?;
+    let opt_in_json: Value = serde_json::from_str(&opt_in_val)?;
+    assert_eq!(opt_in_json["compaction"]["background"], true);
+    Ok(())
 }

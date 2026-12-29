@@ -1,0 +1,7 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Configure deploy"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"form.created","data":{"form":{"id":"frm_deploy","sessionID":"ses_fixture","title":"Deploy options","fields":[{"key":"env","title":"Environment","type":"string","required":true,"options":[{"value":"staging","label":"Staging"},{"value":"prod","label":"Production"}],"custom":false},{"key":"dry_run","title":"Dry run","type":"boolean","default":true},{"key":"hidden_token","type":"string","hidden":true}]}}}
+{"id":"evt_04","type":"form.replied","data":{"id":"frm_deploy","sessionID":"ses_fixture","answer":{"dry_run":true,"env":"staging"}}}
+{"id":"evt_05","type":"session.text.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","ordinal":0,"text":"Deploying to staging (dry run)."}}
+{"id":"evt_06","type":"session.execution.succeeded","data":{"sessionID":"ses_fixture"}}
