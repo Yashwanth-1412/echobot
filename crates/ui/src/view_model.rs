@@ -667,84 +667,37 @@ impl TranscriptViewModel {
                                 sandbox_owner: Some(*sandbox_owner),
                             });
                         }
-                        Block::Attachment {
-                            name,
-                            mime_type,
-                            size_bytes,
-                            ..
-                        } => {
-                            out.push(TranscriptRow {
-                                id: row_id,
-                                turn_id: turn.id.clone(),
-                                item_id: Some(item.id.clone()),
-                                kind: TranscriptRowKind::TurnNotice {
-                                    label: format!(
-                                        "Attachment: {name} ({mime_type}, {size_bytes} bytes)"
-                                    ),
-                                    tone: NoticeTone::Neutral,
-                                    usage: None,
-                                },
-                            });
-                        }
                         Block::QuestionPrompt {
                             title,
-                            fields,
                             answer_json,
                             state,
                             ..
                         } => {
-                            let (label, tone) = match state {
-                                QuestionPromptState::Pending => {
-                                    let summary = fields
-                                        .first()
-                                        .and_then(|field| {
-                                            field.description.as_deref().or(field.title.as_deref())
-                                        })
-                                        .unwrap_or("awaiting response");
-                                    (
-                                        format!("Question ({title}): {summary}"),
-                                        NoticeTone::Warning,
-                                    )
-                                }
-                                QuestionPromptState::Answered => {
-                                    let detail = answer_json.as_deref().unwrap_or("answered");
-                                    (
-                                        format!("Question answered ({title}): {detail}"),
-                                        NoticeTone::Neutral,
-                                    )
-                                }
-                                QuestionPromptState::Cancelled => {
-                                    (format!("Question cancelled ({title})"), NoticeTone::Warning)
-                                }
-                            };
-                            out.push(TranscriptRow {
-                                id: row_id,
+                            entries.push(AuditEntry {
+                                id: format!("audit:{}:{}:{block_ix}", turn.id, item.id),
                                 turn_id: turn.id.clone(),
-                                item_id: Some(item.id.clone()),
-                                kind: TranscriptRowKind::TurnNotice {
-                                    label,
-                                    tone,
-                                    usage: None,
-                                },
+                                category: "Question".to_owned(),
+                                summary: answer_json.as_deref().map_or_else(
+                                    || title.clone(),
+                                    |answer| format!("{title}: {answer}"),
+                                ),
+                                status: match state {
+                                    QuestionPromptState::Pending => "Pending",
+                                    QuestionPromptState::Answered => "Answered",
+                                    QuestionPromptState::Cancelled => "Cancelled",
+                                }
+                                .to_owned(),
+                                sandbox_owner: None,
                             });
                         }
                         Block::Notice { kind, message, .. } => {
-                            let tone = if kind.contains("failed") || kind.contains("error") {
-                                NoticeTone::Danger
-                            } else if kind.contains("retry") || kind.contains("skipped") {
-                                NoticeTone::Warning
-                            } else {
-                                NoticeTone::Neutral
-                            };
-                            out.push(TranscriptRow {
-                                id: row_id,
+                            entries.push(AuditEntry {
+                                id: format!("audit:{}:{}:{block_ix}", turn.id, item.id),
                                 turn_id: turn.id.clone(),
-                                item_id: Some(item.id.clone()),
-                                kind: TranscriptRowKind::TurnNotice {
-                                    label: message.clone(),
-                                    tone,
-                                    usage: None,
-                                },
+                                category: "Notice".to_owned(),
+                                summary: format!("{kind}: {message}"),
+                                status: "Recorded".to_owned(),
+                                sandbox_owner: None,
                             });
                         }
                         Block::Error { code, message, .. } => {

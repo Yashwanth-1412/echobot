@@ -779,11 +779,11 @@ impl OpenCodeReducer {
             return;
         };
         let metadata_json = metadata.and_then(|value| {
-            let serialized = value.to_string();
+            let serialized = canonical_json(&value);
             if serialized.len() <= MAX_NOTICE_METADATA_BYTES {
                 Some(serialized)
             } else {
-                Some(clip(&value, 256).to_string())
+                Some(canonical_json(&clip(&value, 256)))
                     .filter(|clipped| clipped.len() <= MAX_NOTICE_METADATA_BYTES)
             }
         });
@@ -1213,8 +1213,7 @@ impl OpenCodeReducer {
             return;
         }
         if let Some(input) = data.get("input").filter(|input| !input.is_null()) {
-            let extra = input
-                .to_string()
+            let extra = canonical_json(input)
                 .len()
                 .saturating_sub(tool.input_text.len());
             tool.input = Some(input.clone());
@@ -1320,7 +1319,7 @@ impl OpenCodeReducer {
                     arguments_json: tool
                         .input
                         .as_ref()
-                        .map_or_else(|| tool.input_text.clone(), Value::to_string),
+                        .map_or_else(|| tool.input_text.clone(), canonical_json),
                     arguments_complete: tool.input.is_some(),
                     sandbox_owner: SandboxOwner::Harness,
                 },
@@ -1510,11 +1509,11 @@ impl OpenCodeReducer {
             return;
         };
         let answer_json = data.get("answer").map(|answer| {
-            let exact = answer.to_string();
+            let exact = canonical_json(answer);
             if exact.len() <= self.config.limits.max_approval_bytes {
                 exact
             } else {
-                clip(answer, 256).to_string()
+                canonical_json(&clip(answer, 256))
             }
         });
         if let Some(position) = self.forms.iter().position(|form| form.form_id == form_id) {
@@ -1859,12 +1858,12 @@ fn approval_arguments(
         fields.insert("message".to_owned(), Value::from(message));
     }
     let document = Value::Object(fields);
-    let exact = document.to_string();
+    let exact = canonical_json(&document);
     if exact.len() <= max {
         return exact;
     }
     for string_limit in [8192, 1024, 256] {
-        let clipped = clip(&document, string_limit).to_string();
+        let clipped = canonical_json(&clip(&document, string_limit));
         if clipped.len() <= max {
             return clipped;
         }
@@ -1873,7 +1872,39 @@ fn approval_arguments(
         ("permission".to_owned(), Value::from(truncate(action, 256))),
         ("truncated".to_owned(), Value::Bool(true)),
     ]);
-    Value::Object(summary).to_string()
+    canonical_json(&Value::Object(summary))
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let mut entries: Vec<(&String, &Value)> = fields.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let mut out = String::from("{");
+            for (index, (key, field)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                out.push_str(&canonical_json(field));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
 }
 
 fn clip(value: &Value, limit: usize) -> Value {
