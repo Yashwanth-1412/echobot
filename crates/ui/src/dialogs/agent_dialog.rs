@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use app::store::{Agent, AgentSpec, StoredProvider};
-use core::protocol::{AgentId, ProviderInstanceId};
+use core::protocol::{AgentId, ProviderInstanceId, ProviderKind};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -63,7 +63,17 @@ impl AgentDialogView {
             .unwrap_or(default_workspace);
         let initial_model = existing
             .and_then(|agent| agent.default_model_id.clone())
-            .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+            .unwrap_or_else(|| {
+                providers
+                    .iter()
+                    .find(|provider| Some(&provider.instance.id) == selected_provider_id.as_ref())
+                    .map_or("gpt-4o-mini", |provider| match provider.instance.kind {
+                        ProviderKind::OpenCode => "opencode/big-pickle",
+                        ProviderKind::CodexAppServer => "o4-mini",
+                        ProviderKind::OpenAiCompatible => "gpt-4o-mini",
+                    })
+                    .to_owned()
+            });
         let initial_instructions = existing
             .map(|agent| agent.instructions.clone())
             .unwrap_or_else(|| {
@@ -195,11 +205,36 @@ impl Render for AgentDialogView {
                                             "agent-provider:{}",
                                             id
                                         )));
+                                        let provider_kind = provider.instance.kind;
                                         let mut button = Button::new(btn_id)
                                             .small()
                                             .label(provider.instance.display_name.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.selected_provider_id = Some(id.clone());
+                                                let suggested = match provider_kind {
+                                                    ProviderKind::OpenCode => "opencode/big-pickle",
+                                                    ProviderKind::CodexAppServer => "o4-mini",
+                                                    ProviderKind::OpenAiCompatible => "gpt-4o-mini",
+                                                };
+                                                let current = this
+                                                    .model_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_owned();
+                                                let other_suggestions = [
+                                                    "opencode/big-pickle",
+                                                    "o4-mini",
+                                                    "gpt-4o-mini",
+                                                    "gpt-4.1",
+                                                ];
+                                                if current.is_empty()
+                                                    || other_suggestions.contains(&current.as_str())
+                                                {
+                                                    this.model_input.update(cx, |state, cx| {
+                                                        state.set_value(suggested, window, cx);
+                                                    });
+                                                }
                                                 cx.notify();
                                             }));
                                         if selected {

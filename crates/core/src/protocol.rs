@@ -100,6 +100,10 @@ define_id!(
     /// Stable identifier linking a tool call, approval prompt, and tool result.
     ToolCallId
 );
+define_id!(
+    /// Stable identifier linking an interactive question request and its resolution.
+    QuestionId
+);
 
 /// Deterministic SHA-256 digest of canonical tool arguments or content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -139,6 +143,8 @@ pub enum ProviderKind {
     OpenAiCompatible,
     /// Official OpenAI Codex `app-server` JSON-RPC harness (`AgentRuntime`).
     CodexAppServer,
+    /// OpenCode 2 HTTP/SSE agent server (`AgentRuntime`).
+    OpenCode,
 }
 
 /// Configured provider instance without secrets.
@@ -218,6 +224,19 @@ impl Capabilities {
     /// Default capability set for external `AgentRuntime` harnesses (Honest Split).
     #[must_use]
     pub const fn harness_default() -> Self {
+        Self {
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_resume: true,
+            supports_native_approvals: true,
+            supports_mcp_tools: true,
+            sandbox_owner: SandboxOwner::Harness,
+        }
+    }
+
+    /// Capability set for the OpenCode 2 harness, including per-session MCP registration.
+    #[must_use]
+    pub const fn opencode_default() -> Self {
         Self {
             supports_steer: true,
             supports_interrupt: true,
@@ -410,6 +429,8 @@ pub enum SessionStatus {
     Running,
     /// An active turn is paused waiting for one or more user approvals.
     AwaitingApproval,
+    /// An active turn is paused waiting for one or more user question responses.
+    AwaitingQuestion,
     /// Session is permanently closed.
     Closed,
 }
@@ -422,6 +443,8 @@ pub enum TurnStatus {
     Running,
     /// Turn is paused awaiting user approval.
     AwaitingApproval,
+    /// Turn is paused awaiting user question response.
+    AwaitingQuestion,
     /// Turn finished normally.
     Completed,
     /// Turn was interrupted before completion.
@@ -476,6 +499,10 @@ pub enum ItemKind {
     ToolResult,
     /// Interactive approval checkpoint.
     ApprovalPrompt,
+    /// Interactive question/form prompt.
+    QuestionPrompt,
+    /// Structured status or lifecycle notice (retry, compaction, progress, revert).
+    Notice,
     /// Error record attached to the turn.
     Error,
 }
@@ -565,6 +592,70 @@ impl From<ApprovalDecisionKind> for ApprovalPromptState {
     }
 }
 
+/// Supported input types for an interactive question field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionFieldKind {
+    /// Free-form string input (optionally paired with `options`).
+    Text,
+    /// Single-choice selection from `options`.
+    Select,
+    /// Multi-choice selection from `options`.
+    MultiSelect,
+    /// Yes/no boolean input.
+    Boolean,
+    /// Floating-point numeric input.
+    Number,
+    /// Integer numeric input.
+    Integer,
+}
+
+/// One selectable option inside a [`QuestionField`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    /// Value submitted in the answer map when selected.
+    pub value: String,
+    /// Human-readable option label.
+    pub label: String,
+    /// Optional clarifying description.
+    pub description: Option<String>,
+}
+
+/// Structured prompt field presented in an interactive question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionField {
+    /// Answer map key submitted when replying.
+    pub key: String,
+    /// Short field title.
+    pub title: Option<String>,
+    /// Detailed prompt or question text.
+    pub description: Option<String>,
+    /// Field input kind.
+    pub kind: QuestionFieldKind,
+    /// Whether an answer is required for this field.
+    pub required: bool,
+    /// Predefined options when applicable.
+    pub options: Vec<QuestionOption>,
+    /// Whether custom free-form input is permitted alongside `options`.
+    pub allow_custom: bool,
+    /// Optional placeholder hint.
+    pub placeholder: Option<String>,
+    /// Optional default value.
+    pub default_value: Option<serde_json::Value>,
+}
+
+/// Resolution state displayed on a question prompt block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionPromptState {
+    /// Waiting for user response.
+    Pending,
+    /// Answered by the user or provider confirmation.
+    Answered,
+    /// Cancelled before being answered.
+    Cancelled,
+}
+
 /// Typed content segment inside an `Item`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -573,6 +664,17 @@ pub enum Block {
     Text {
         /// Text payload.
         text: String,
+    },
+    /// Prompt attachment (image or file URI with bounded size metadata).
+    Attachment {
+        /// Display filename.
+        name: String,
+        /// Media MIME type (for example `image/png`).
+        mime_type: String,
+        /// Bounded `data:` or validated `file://` URI.
+        uri: String,
+        /// Decoded or declared payload size in bytes.
+        size_bytes: u64,
     },
     /// Model reasoning / thinking content.
     Thinking {
@@ -619,6 +721,28 @@ pub enum Block {
         sandbox_owner: SandboxOwner,
         /// Current resolution state.
         state: ApprovalPromptState,
+    },
+    /// Interactive question/form prompt card.
+    QuestionPrompt {
+        /// Matching `QuestionId`.
+        question_id: QuestionId,
+        /// Form or question title.
+        title: String,
+        /// Fields requested from the user.
+        fields: Vec<QuestionField>,
+        /// Serialized answer JSON once answered.
+        answer_json: Option<String>,
+        /// Current resolution state.
+        state: QuestionPromptState,
+    },
+    /// Structured runtime notice (retry, compaction, tool progress, revert).
+    Notice {
+        /// Stable machine-readable notice category.
+        kind: String,
+        /// Human-readable summary.
+        message: String,
+        /// Optional bounded JSON metadata.
+        metadata_json: Option<String>,
     },
     /// Placeholder replacing redacted or truncated output.
     RedactedOutput {
@@ -840,7 +964,9 @@ impl Session {
                 }
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(self.status, "interrupt_turn"));
                 }
@@ -851,7 +977,10 @@ impl Session {
                 tool_call_id,
                 ..
             } => {
-                if self.status != SessionStatus::AwaitingApproval {
+                if !matches!(
+                    self.status,
+                    SessionStatus::AwaitingApproval | SessionStatus::AwaitingQuestion
+                ) {
                     return Err(invalid_session_transition(self.status, "respond_approval"));
                 }
                 self.require_active_turn_id(turn_id)?;
@@ -871,6 +1000,38 @@ impl Session {
                 if !has_pending {
                     return Err(CoreError::ApprovalNotFound {
                         tool_call_id: tool_call_id.clone(),
+                    });
+                }
+                Ok(())
+            }
+            Command::RespondQuestion {
+                turn_id,
+                question_id,
+                ..
+            } => {
+                if !matches!(
+                    self.status,
+                    SessionStatus::AwaitingApproval | SessionStatus::AwaitingQuestion
+                ) {
+                    return Err(invalid_session_transition(self.status, "respond_question"));
+                }
+                self.require_active_turn_id(turn_id)?;
+                let turn = self.active_turn_ref(turn_id)?;
+                let has_pending = turn.items.iter().any(|item| {
+                    item.blocks.iter().any(|block| {
+                        matches!(
+                            block,
+                            Block::QuestionPrompt {
+                                question_id: id,
+                                state: QuestionPromptState::Pending,
+                                ..
+                            } if id == question_id
+                        )
+                    })
+                });
+                if !has_pending {
+                    return Err(CoreError::QuestionNotFound {
+                        question_id: question_id.clone(),
                     });
                 }
                 Ok(())
@@ -1000,7 +1161,9 @@ impl Session {
             } => {
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(self.status, "item_started"));
                 }
@@ -1028,7 +1191,9 @@ impl Session {
             } => {
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(self.status, "block_delta"));
                 }
@@ -1057,7 +1222,9 @@ impl Session {
             } => {
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(self.status, "item_completed"));
                 }
@@ -1096,7 +1263,9 @@ impl Session {
             } => {
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(
                         self.status,
@@ -1156,7 +1325,10 @@ impl Session {
                 tool_call_id,
                 decision,
             } => {
-                if self.status != SessionStatus::AwaitingApproval {
+                if !matches!(
+                    self.status,
+                    SessionStatus::AwaitingApproval | SessionStatus::AwaitingQuestion
+                ) {
                     return Err(invalid_session_transition(self.status, "approval_resolved"));
                 }
                 let turn = self.active_turn_mut(turn_id)?;
@@ -1197,21 +1369,132 @@ impl Session {
                         tool_call_id: tool_call_id.clone(),
                     });
                 }
-                let still_pending = turn.items.iter().any(|item| {
+                let (next_session, next_turn) = active_wait_status(turn);
+                turn.status = next_turn;
+                self.status = next_session;
+            }
+            EventPayload::QuestionRequested {
+                turn_id,
+                item_id,
+                question_id,
+                title,
+                fields,
+            } => {
+                if !matches!(
+                    self.status,
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
+                ) {
+                    return Err(invalid_session_transition(
+                        self.status,
+                        "question_requested",
+                    ));
+                }
+                let turn = self.active_turn_mut(turn_id)?;
+                let duplicate = turn.items.iter().any(|item| {
                     item.blocks.iter().any(|block| {
                         matches!(
                             block,
-                            Block::ApprovalPrompt {
-                                state: ApprovalPromptState::Pending,
+                            Block::QuestionPrompt {
+                                question_id: existing_id,
                                 ..
-                            }
+                            } if existing_id == question_id
                         )
                     })
                 });
-                if !still_pending {
-                    turn.status = TurnStatus::Running;
-                    self.status = SessionStatus::Running;
+                if duplicate {
+                    return Err(CoreError::InvalidTransition {
+                        entity: "question".to_owned(),
+                        from: "existing".to_owned(),
+                        action: "question_requested".to_owned(),
+                    });
                 }
+                let prompt_block = Block::QuestionPrompt {
+                    question_id: question_id.clone(),
+                    title: title.clone(),
+                    fields: fields.clone(),
+                    answer_json: None,
+                    state: QuestionPromptState::Pending,
+                };
+                if let Some(existing) = turn.items.iter_mut().find(|item| &item.id == item_id) {
+                    if existing.status.is_terminal() {
+                        return Err(CoreError::InvalidTransition {
+                            entity: "item".to_owned(),
+                            from: item_status_label(existing.status).to_owned(),
+                            action: "question_requested".to_owned(),
+                        });
+                    }
+                    existing.blocks.push(prompt_block);
+                } else {
+                    turn.items.push(Item {
+                        id: item_id.clone(),
+                        provider_item_id: None,
+                        kind: ItemKind::QuestionPrompt,
+                        status: ItemStatus::InProgress,
+                        blocks: vec![prompt_block],
+                    });
+                }
+                let (next_session, next_turn) = active_wait_status(turn);
+                turn.status = next_turn;
+                self.status = next_session;
+            }
+            EventPayload::QuestionResolved {
+                turn_id,
+                item_id,
+                question_id,
+                state,
+                answer_json,
+            } => {
+                if !matches!(
+                    self.status,
+                    SessionStatus::AwaitingApproval | SessionStatus::AwaitingQuestion
+                ) {
+                    return Err(invalid_session_transition(self.status, "question_resolved"));
+                }
+                let turn = self.active_turn_mut(turn_id)?;
+                let mut resolved = false;
+                for item in &mut turn.items {
+                    if &item.id == item_id {
+                        for block in &mut item.blocks {
+                            if let Block::QuestionPrompt {
+                                question_id: id,
+                                state: block_state,
+                                answer_json: block_answer,
+                                ..
+                            } = block
+                                && id == question_id
+                                && *block_state == QuestionPromptState::Pending
+                            {
+                                *block_state = *state;
+                                block_answer.clone_from(answer_json);
+                                resolved = true;
+                            }
+                        }
+                        if resolved
+                            && item.kind == ItemKind::QuestionPrompt
+                            && !item.blocks.iter().any(|block| {
+                                matches!(
+                                    block,
+                                    Block::QuestionPrompt {
+                                        state: QuestionPromptState::Pending,
+                                        ..
+                                    }
+                                )
+                            })
+                        {
+                            item.status = ItemStatus::Completed;
+                        }
+                    }
+                }
+                if !resolved {
+                    return Err(CoreError::QuestionNotFound {
+                        question_id: question_id.clone(),
+                    });
+                }
+                let (next_session, next_turn) = active_wait_status(turn);
+                turn.status = next_turn;
+                self.status = next_session;
             }
             EventPayload::UsageUpdated {
                 turn_id,
@@ -1220,7 +1503,9 @@ impl Session {
             } => {
                 if !matches!(
                     self.status,
-                    SessionStatus::Running | SessionStatus::AwaitingApproval
+                    SessionStatus::Running
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::AwaitingQuestion
                 ) {
                     return Err(invalid_session_transition(self.status, "usage_updated"));
                 }
@@ -1243,7 +1528,9 @@ impl Session {
                     TurnTerminalStatus::Interrupted | TurnTerminalStatus::Failed => {
                         if !matches!(
                             self.status,
-                            SessionStatus::Running | SessionStatus::AwaitingApproval
+                            SessionStatus::Running
+                                | SessionStatus::AwaitingApproval
+                                | SessionStatus::AwaitingQuestion
                         ) {
                             return Err(invalid_session_transition(self.status, "turn_completed"));
                         }
@@ -1255,17 +1542,8 @@ impl Session {
                         .items
                         .iter()
                         .any(|item| item.status == ItemStatus::InProgress)
-                        || turn.items.iter().any(|item| {
-                            item.blocks.iter().any(|block| {
-                                matches!(
-                                    block,
-                                    Block::ApprovalPrompt {
-                                        state: ApprovalPromptState::Pending,
-                                        ..
-                                    }
-                                )
-                            })
-                        }))
+                        || has_pending_approval(turn)
+                        || has_pending_question(turn))
                 {
                     return Err(CoreError::InvalidTransition {
                         entity: "turn".to_owned(),
@@ -1287,10 +1565,18 @@ impl Session {
                             item.status = item_terminal;
                         }
                         for block in &mut item.blocks {
-                            if let Block::ApprovalPrompt { state, .. } = block
-                                && *state == ApprovalPromptState::Pending
-                            {
-                                *state = ApprovalPromptState::Cancelled;
+                            match block {
+                                Block::ApprovalPrompt { state, .. }
+                                    if *state == ApprovalPromptState::Pending =>
+                                {
+                                    *state = ApprovalPromptState::Cancelled;
+                                }
+                                Block::QuestionPrompt { state, .. }
+                                    if *state == QuestionPromptState::Pending =>
+                                {
+                                    *state = QuestionPromptState::Cancelled;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1421,7 +1707,8 @@ impl Command {
             | Self::StartTurn { thread_id, .. }
             | Self::SteerTurn { thread_id, .. }
             | Self::InterruptTurn { thread_id, .. }
-            | Self::RespondApproval { thread_id, .. } => thread_id,
+            | Self::RespondApproval { thread_id, .. }
+            | Self::RespondQuestion { thread_id, .. } => thread_id,
         }
     }
 }
@@ -1716,11 +2003,56 @@ fn write_canonical_json(value: &CanonicalJson, out: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
+fn has_pending_approval(turn: &Turn) -> bool {
+    turn.items.iter().any(|item| {
+        item.blocks.iter().any(|block| {
+            matches!(
+                block,
+                Block::ApprovalPrompt {
+                    state: ApprovalPromptState::Pending,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+fn has_pending_question(turn: &Turn) -> bool {
+    turn.items.iter().any(|item| {
+        item.blocks.iter().any(|block| {
+            matches!(
+                block,
+                Block::QuestionPrompt {
+                    state: QuestionPromptState::Pending,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+fn active_wait_status(turn: &Turn) -> (SessionStatus, TurnStatus) {
+    if has_pending_approval(turn) {
+        (
+            SessionStatus::AwaitingApproval,
+            TurnStatus::AwaitingApproval,
+        )
+    } else if has_pending_question(turn) {
+        (
+            SessionStatus::AwaitingQuestion,
+            TurnStatus::AwaitingQuestion,
+        )
+    } else {
+        (SessionStatus::Running, TurnStatus::Running)
+    }
+}
+
 fn session_status_label(status: SessionStatus) -> &'static str {
     match status {
         SessionStatus::Idle => "idle",
         SessionStatus::Running => "running",
         SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::AwaitingQuestion => "awaiting_question",
         SessionStatus::Closed => "closed",
     }
 }
@@ -1920,6 +2252,17 @@ pub enum Command {
         /// User decision.
         decision: ApprovalDecisionKind,
     },
+    /// Respond to or cancel a pending interactive question prompt.
+    RespondQuestion {
+        /// Target thread ID.
+        thread_id: ThreadId,
+        /// Active turn ID.
+        turn_id: TurnId,
+        /// Question prompt being answered or cancelled.
+        question_id: QuestionId,
+        /// Field-key to answer map, or `None` to cancel the question.
+        answer: Option<BTreeMap<String, serde_json::Value>>,
+    },
 }
 
 /// Sequenced canonical event emitted by the runtime and persisted per thread.
@@ -2049,6 +2392,32 @@ pub enum EventPayload {
         /// User decision.
         decision: ApprovalDecisionKind,
     },
+    /// Execution paused pending user input on an interactive question/form.
+    QuestionRequested {
+        /// Active turn identifier.
+        turn_id: TurnId,
+        /// Internal item identifier for the question card.
+        item_id: ItemId,
+        /// Stable question identifier.
+        question_id: QuestionId,
+        /// Prompt title.
+        title: String,
+        /// Parsed interactive fields.
+        fields: Vec<QuestionField>,
+    },
+    /// Pending question prompt was answered or cancelled.
+    QuestionResolved {
+        /// Active turn identifier.
+        turn_id: TurnId,
+        /// Internal item identifier for the question card.
+        item_id: ItemId,
+        /// Resolved question identifier.
+        question_id: QuestionId,
+        /// Final resolution state.
+        state: QuestionPromptState,
+        /// Serialized answer JSON when answered.
+        answer_json: Option<String>,
+    },
     /// Token usage update for an active turn.
     UsageUpdated {
         /// Active turn identifier.
@@ -2114,6 +2483,11 @@ pub enum CoreError {
         /// Missing or resolved tool call ID.
         tool_call_id: ToolCallId,
     },
+    /// Referenced question prompt was not found or already resolved.
+    QuestionNotFound {
+        /// Missing or resolved question ID.
+        question_id: QuestionId,
+    },
     /// Malformed or invalid canonical input (e.g. invalid JSON for digest).
     InvalidInput {
         /// Human-readable reason.
@@ -2152,6 +2526,9 @@ impl fmt::Display for CoreError {
                     f,
                     "pending approval not found for tool call: {tool_call_id}"
                 )
+            }
+            Self::QuestionNotFound { question_id } => {
+                write!(f, "pending question not found: {question_id}")
             }
             Self::InvalidInput { reason } => write!(f, "invalid input: {reason}"),
         }

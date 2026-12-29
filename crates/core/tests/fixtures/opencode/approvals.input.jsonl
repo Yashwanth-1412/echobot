@@ -1,0 +1,18 @@
+{"id":"evt_00","type":"session.inbox.enqueued","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt","item":{"type":"user","payload":{"text":"Update the banner"},"delivery":"steer"}}}
+{"id":"evt_01","type":"session.execution.started","data":{"sessionID":"ses_fixture"}}
+{"id":"evt_02","type":"session.inbox.delivered","data":{"sessionID":"ses_fixture","inboxID":"msg_prompt"}}
+{"id":"evt_03","type":"session.tool.input.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_w","name":"write"}}
+{"id":"evt_04","type":"session.tool.called","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_w","input":{"path":"/srv/banner.txt","content":"Welcome"},"executed":false}}
+{"id":"evt_05","type":"session.tool.input.started","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_s","name":"shell"}}
+{"id":"evt_06","type":"session.tool.called","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_s","input":{"command":"rm -rf build"},"executed":false}}
+{"id":"evt_07","type":"permission.asked","data":{"id":"per_outside","sessionID":"ses_fixture","action":"external_directory","resources":["/srv/*"],"save":["/srv/*"],"source":{"type":"tool","messageID":"msg_a1","id":"call_w"}}}
+{"id":"evt_08","type":"permission.replied","data":{"sessionID":"ses_fixture","requestID":"per_outside","reply":"once"}}
+{"id":"evt_09","type":"permission.asked","data":{"id":"per_edit","sessionID":"ses_fixture","action":"edit","resources":["/srv/banner.txt"],"save":["*"],"metadata":{"diff":"+Welcome"},"source":{"type":"tool","messageID":"msg_a1","id":"call_w"}}}
+{"id":"evt_10","type":"permission.asked","data":{"id":"per_shell","sessionID":"ses_fixture","action":"shell","resources":["rm -rf build"],"save":["rm *"],"source":{"type":"tool","messageID":"msg_a1","id":"call_s"}}}
+{"id":"evt_11","type":"permission.replied","data":{"sessionID":"ses_fixture","requestID":"per_shell","reply":"reject"}}
+{"id":"evt_12","type":"permission.replied","data":{"sessionID":"ses_fixture","requestID":"per_edit","reply":"reject"}}
+{"id":"evt_13","type":"permission.replied","data":{"sessionID":"ses_fixture","requestID":"per_unknown","reply":"once"}}
+{"id":"evt_14","type":"session.tool.failed","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_w","error":{"type":"permission.rejected","message":"The user declined this request."},"executed":false}}
+{"id":"evt_15","type":"session.tool.failed","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","id":"call_s","error":{"type":"permission.rejected","message":"The user declined this request."},"executed":false}}
+{"id":"evt_16","type":"session.step.ended","data":{"sessionID":"ses_fixture","assistantMessageID":"msg_a1","finish":"tool-calls","cost":0,"tokens":{"input":40,"output":25,"reasoning":3,"cache":{"read":0,"write":10}}}}
+{"id":"evt_17","type":"session.execution.succeeded","data":{"sessionID":"ses_fixture"}}

@@ -9,6 +9,12 @@
 //! subscribers. Each block is redacted as one stream: text is released once
 //! later fragments can no longer change its redaction, and every way a turn
 //! can end releases what is still held.
+//!
+//! OpenCode turns run on a harness session instead: a driver task reduces the
+//! server's events, and this module persists them through the same processor,
+//! forwarding steer and approval commands to the driver.
+
+mod opencode_turn;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -19,14 +25,16 @@ use std::time::Duration;
 use core::protocol::{
     AgentId, Block, BlockDelta, Capabilities, Command, CoreError, Cursor, Event, EventId,
     EventPayload, ItemId, ItemKind, ItemTerminalStatus, ModelRef, ProviderInstance,
-    ProviderInstanceId, ProviderKind, SandboxOwner, Seq, Session, Snapshot, StopReason,
-    StopReasonSource, ThreadId, ToolCallId, TurnId, TurnTerminalStatus, Usage, UsageUpdateMode,
+    ProviderInstanceId, ProviderKind, QuestionField, QuestionId, QuestionOption,
+    QuestionPromptState, SandboxOwner, Seq, Session, Snapshot, StopReason, StopReasonSource,
+    ThreadId, ToolCallId, TurnId, TurnTerminalStatus, Usage, UsageUpdateMode,
 };
 use core::reducers::ReducedEvent;
 use futures_util::future::{Either, select};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::chat_model::{ChatModel, ChatModelRequest, ModelInfo};
+use crate::opencode::{OpenCodeError, OpenCodeOptions, OpenCodeServers, TurnControl};
 use crate::secrets::redactor::RedactionStream;
 use crate::secrets::{
     MaskedSecret, SecretBackendKind, SecretError, SecretKey, SecretRedactor, SecretStore,
@@ -49,6 +57,7 @@ pub const DEFAULT_SNAPSHOT_COMPACTION_THRESHOLD: usize = 256;
 
 const SUBSCRIPTION_CAPACITY: usize = 256;
 const MODEL_EVENT_CHANNEL_CAPACITY: usize = 64;
+const CONTROL_CHANNEL_CAPACITY: usize = 16;
 const MAX_ERROR_DETAIL_BYTES: usize = 4096;
 
 /// Configuration for [`RuntimeHandle`].
@@ -153,6 +162,8 @@ pub enum RuntimeError {
     InvalidCommand(String),
     /// Provider kind is not supported by this runtime path.
     UnsupportedProvider(String),
+    /// OpenCode server or adapter failure.
+    OpenCode(String),
     /// Runtime has been shut down.
     Shutdown,
 }
@@ -176,6 +187,7 @@ impl fmt::Display for RuntimeError {
             Self::UnsupportedProvider(id) => {
                 write!(f, "provider kind is not supported by chat streaming: {id}")
             }
+            Self::OpenCode(message) => write!(f, "OpenCode error: {message}"),
             Self::Shutdown => f.write_str("runtime has been shut down"),
         }
     }
@@ -311,6 +323,7 @@ struct RuntimeInner {
     chat_model: Arc<dyn ChatModel>,
     config: RuntimeConfig,
     redactor: Arc<SecretRedactor>,
+    opencode: OpenCodeServers,
     threads: Mutex<HashMap<ThreadId, ThreadStateHandle>>,
     tasks: Mutex<Vec<watch::Receiver<bool>>>,
     lifecycle: watch::Sender<Lifecycle>,
@@ -346,6 +359,15 @@ struct ActiveTurn {
     turn_id: TurnId,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
+    /// Commands for a harness turn driver.
+    control: Option<mpsc::Sender<TurnControl>>,
+}
+
+/// A turn that has been persisted and marked active.
+struct BegunTurn<T> {
+    prepared: T,
+    cancel: watch::Receiver<bool>,
+    done: DoneSignal,
 }
 
 struct DoneSignal {
@@ -797,7 +819,7 @@ impl<'a> TurnProcessor<'a> {
         held.and(closed)
     }
 
-    fn finish_failed(&mut self, message: String) -> Result<(), RuntimeError> {
+    fn finish_failed(&mut self, code: &str, message: String) -> Result<(), RuntimeError> {
         let held = self.flush_held();
         self.pending
             .push(PendingEvent::Payload(EventPayload::Error {
@@ -808,10 +830,7 @@ impl<'a> TurnProcessor<'a> {
             .push(PendingEvent::Payload(EventPayload::TurnCompleted {
                 turn_id: self.turn_id.clone(),
                 status: TurnTerminalStatus::Failed,
-                stop_reason: StopReason::error(
-                    StopReasonSource::Local,
-                    Some("model_error".to_owned()),
-                ),
+                stop_reason: StopReason::error(StopReasonSource::Local, Some(code.to_owned())),
                 usage: Usage::default(),
                 usage_mode: UsageUpdateMode::Cumulative,
             }));
@@ -836,13 +855,33 @@ impl RuntimeHandle {
         chat_model: Arc<dyn ChatModel>,
         config: RuntimeConfig,
     ) -> Self {
+        Self::with_opencode_options(
+            store,
+            secrets,
+            chat_model,
+            config,
+            OpenCodeOptions::default(),
+        )
+    }
+
+    /// Like [`RuntimeHandle::new`], with explicit OpenCode adapter settings.
+    #[must_use]
+    pub fn with_opencode_options(
+        store: Store,
+        secrets: Arc<dyn SecretStore>,
+        chat_model: Arc<dyn ChatModel>,
+        config: RuntimeConfig,
+        opencode: OpenCodeOptions,
+    ) -> Self {
+        let redactor = Arc::new(SecretRedactor::new());
         Self {
             inner: Arc::new(RuntimeInner {
                 store: Mutex::new(store),
                 secrets,
                 chat_model,
                 config: config.validated(),
-                redactor: Arc::new(SecretRedactor::new()),
+                opencode: OpenCodeServers::new(opencode, Arc::clone(&redactor)),
+                redactor,
                 threads: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Vec::new()),
                 lifecycle: watch::Sender::new(Lifecycle::default()),
@@ -941,6 +980,28 @@ impl RuntimeHandle {
     /// Returns a store or credential error when deletion fails.
     pub fn delete_provider(&self, id: &ProviderInstanceId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
+        let cleanup_bindings = {
+            let store = lock(&self.inner.store);
+            let provider = store.get_provider(id).map_err(RuntimeError::store)?;
+            match provider.filter(|p| p.instance.kind == ProviderKind::OpenCode) {
+                Some(provider) => store
+                    .list_native_sessions_for_provider(id)
+                    .map_err(RuntimeError::store)?
+                    .into_iter()
+                    .map(|(_, native)| {
+                        (
+                            provider
+                                .instance
+                                .endpoint
+                                .clone()
+                                .filter(|ep| !ep.is_empty()),
+                            native.session_id,
+                        )
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
         let key = SecretKey::for_provider(id).map_err(RuntimeError::secret)?;
         let secret_deleted = self
             .inner
@@ -951,6 +1012,7 @@ impl RuntimeHandle {
             let mut store = lock(&self.inner.store);
             store.delete_provider(id).map_err(RuntimeError::store)?
         };
+        self.schedule_opencode_cleanup(cleanup_bindings);
         Ok(provider_deleted || secret_deleted)
     }
 
@@ -1087,13 +1149,23 @@ impl RuntimeHandle {
     pub fn delete_agent(&self, id: &AgentId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
         let map = lock(&self.inner.threads);
-        let owned: Vec<ThreadId> = lock(&self.inner.store)
-            .list_threads_for_agent(id)
-            .map_err(RuntimeError::store)?
-            .into_iter()
-            .map(|thread| thread.id)
-            .collect();
-        self.delete_retiring(map, &owned, |store| store.delete_agent(id))
+        let (owned, cleanup_bindings) = {
+            let store = lock(&self.inner.store);
+            let owned: Vec<ThreadId> = store
+                .list_threads_for_agent(id)
+                .map_err(RuntimeError::store)?
+                .into_iter()
+                .map(|thread| thread.id)
+                .collect();
+            let mut bindings = Vec::new();
+            for thread_id in &owned {
+                collect_opencode_cleanup_bindings(&store, thread_id, &mut bindings)?;
+            }
+            (owned, bindings)
+        };
+        let deleted = self.delete_retiring(map, &owned, |store| store.delete_agent(id))?;
+        self.schedule_opencode_cleanup(cleanup_bindings);
+        Ok(deleted)
     }
 
     /// Creates a persistent thread row for an agent and initial model.
@@ -1173,9 +1245,16 @@ impl RuntimeHandle {
     pub fn delete_thread(&self, id: &ThreadId) -> Result<bool, RuntimeError> {
         let _admission = self.admit()?;
         let map = lock(&self.inner.threads);
-        self.delete_retiring(map, std::slice::from_ref(id), |store| {
+        let mut cleanup_bindings = Vec::new();
+        {
+            let store = lock(&self.inner.store);
+            collect_opencode_cleanup_bindings(&store, id, &mut cleanup_bindings)?;
+        }
+        let deleted = self.delete_retiring(map, std::slice::from_ref(id), |store| {
             store.delete_thread(id)
-        })
+        })?;
+        self.schedule_opencode_cleanup(cleanup_bindings);
+        Ok(deleted)
     }
 
     /// Deletes rows and retires the affected thread states while holding the
@@ -1213,12 +1292,13 @@ impl RuntimeHandle {
         store.export_thread(id).map_err(RuntimeError::store)
     }
 
-    /// Lists models for a provider instance, reading any API key from the
-    /// credential store at call time. Loopback endpoints may omit a key.
+    /// Lists models for a provider instance, reading any API key or password
+    /// from the credential store at call time. Loopback endpoints may omit a
+    /// key; an OpenCode provider without an endpoint starts the local server.
     ///
     /// # Errors
     ///
-    /// Returns a provider, credential, or redacted chat model error.
+    /// Returns a provider, credential, or redacted adapter error.
     pub async fn list_models(
         &self,
         provider_id: &ProviderInstanceId,
@@ -1231,8 +1311,12 @@ impl RuntimeHandle {
                 .map_err(RuntimeError::store)?
                 .ok_or_else(|| RuntimeError::ProviderNotFound(provider_id.to_string()))?
         };
-        if stored.instance.kind != ProviderKind::OpenAiCompatible {
-            return Err(RuntimeError::UnsupportedProvider(provider_id.to_string()));
+        match stored.instance.kind {
+            ProviderKind::OpenAiCompatible => {}
+            ProviderKind::OpenCode => return self.list_opencode_models(&stored).await,
+            ProviderKind::CodexAppServer => {
+                return Err(RuntimeError::UnsupportedProvider(provider_id.to_string()));
+            }
         }
         let endpoint = stored
             .instance
@@ -1375,9 +1459,9 @@ impl RuntimeHandle {
                 prompt,
             } => {
                 let state_handle = self.thread_state(&thread_id)?;
-                let session = {
+                let (session, control) = {
                     let state = lock(&state_handle);
-                    state.session.clone()
+                    (state.session.clone(), state.control_for(&turn_id))
                 };
                 let command = Command::SteerTurn {
                     thread_id: thread_id.clone(),
@@ -1387,6 +1471,12 @@ impl RuntimeHandle {
                 session
                     .validate_command(&command)
                     .map_err(|error| self.core_error(error))?;
+                if let Some(control) = control {
+                    let text = self.inner.redactor.redact(&prompt);
+                    return self
+                        .request_turn(control, |reply| TurnControl::Steer { text, reply })
+                        .await;
+                }
                 let state_handle_clone = Arc::clone(&state_handle);
                 self.append_single_event(
                     &thread_id,
@@ -1445,6 +1535,16 @@ impl RuntimeHandle {
                 session
                     .validate_command(&command)
                     .map_err(|error| self.core_error(error))?;
+                let control = lock(&state_handle).control_for(&turn_id);
+                if let Some(control) = control {
+                    return self
+                        .request_turn(control, |reply| TurnControl::Approve {
+                            tool_call_id,
+                            decision,
+                            reply,
+                        })
+                        .await;
+                }
                 self.append_single_event(
                     &thread_id,
                     &state_handle,
@@ -1453,6 +1553,82 @@ impl RuntimeHandle {
                         item_id,
                         tool_call_id,
                         decision,
+                    },
+                    true,
+                )
+            }
+            Command::RespondQuestion {
+                thread_id,
+                turn_id,
+                question_id,
+                answer,
+            } => {
+                let state_handle = self.thread_state(&thread_id)?;
+                let (session, item_id) = {
+                    let state = lock(&state_handle);
+                    let session = state.session.clone();
+                    let prompt_item = session
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.id == turn_id)
+                        .and_then(|turn| {
+                            turn.items.iter().find_map(|item| {
+                                item.blocks
+                                    .iter()
+                                    .any(|block| {
+                                        matches!(
+                                            block,
+                                            Block::QuestionPrompt {
+                                                question_id: id,
+                                                state: QuestionPromptState::Pending,
+                                                ..
+                                            } if id == &question_id
+                                        )
+                                    })
+                                    .then(|| item.id.clone())
+                            })
+                        })
+                        .ok_or_else(|| {
+                            RuntimeError::Core(format!("pending question not found: {question_id}"))
+                        })?;
+                    (session, prompt_item)
+                };
+                let command = Command::RespondQuestion {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    question_id: question_id.clone(),
+                    answer: answer.clone(),
+                };
+                session
+                    .validate_command(&command)
+                    .map_err(|error| self.core_error(error))?;
+                let control = lock(&state_handle).control_for(&turn_id);
+                if let Some(control) = control {
+                    return self
+                        .request_turn(control, |reply| TurnControl::AnswerQuestion {
+                            question_id,
+                            answer,
+                            reply,
+                        })
+                        .await;
+                }
+                let (state, answer_json) = match answer {
+                    Some(map) => (
+                        QuestionPromptState::Answered,
+                        serde_json::to_string(&map).ok(),
+                    ),
+                    None => (QuestionPromptState::Cancelled, None),
+                };
+                self.append_single_event(
+                    &thread_id,
+                    &state_handle,
+                    EventPayload::QuestionResolved {
+                        turn_id,
+                        item_id,
+                        question_id,
+                        state,
+                        answer_json,
                     },
                     true,
                 )
@@ -1495,10 +1671,23 @@ impl RuntimeHandle {
                 .map_err(RuntimeError::store)?
                 .ok_or_else(|| RuntimeError::ProviderNotFound(model.provider.to_string()))?
         };
-        if stored_provider.instance.kind != ProviderKind::OpenAiCompatible {
-            return Err(RuntimeError::UnsupportedProvider(
-                model.provider.to_string(),
-            ));
+        match stored_provider.instance.kind {
+            ProviderKind::OpenAiCompatible => {}
+            ProviderKind::OpenCode => {
+                return self.start_opencode_turn(
+                    thread_id,
+                    turn_id,
+                    input,
+                    state_handle,
+                    &stored_provider,
+                    agent,
+                );
+            }
+            ProviderKind::CodexAppServer => {
+                return Err(RuntimeError::UnsupportedProvider(
+                    model.provider.to_string(),
+                ));
+            }
         }
         let endpoint = stored_provider
             .instance
@@ -1514,6 +1703,46 @@ impl RuntimeHandle {
         if secret.is_none() && !is_loopback_endpoint(&endpoint) {
             return Err(RuntimeError::MissingCredential(model.provider.to_string()));
         }
+        let _holds_off_shutdown = self.admit()?;
+        let begun =
+            self.begin_turn(thread_id, &turn_id, input, &state_handle, None, |session| {
+                ChatModelRequest::from_turns(
+                    turn_id.clone(),
+                    session.model.model_id.clone(),
+                    &session.turns,
+                    Some(agent.instructions.clone()),
+                )
+            })?;
+        let handle = self.clone();
+        let thread_for_task = thread_id.clone();
+        tokio::spawn(async move {
+            let _done = begun.done;
+            handle
+                .run_turn(TurnJob {
+                    thread_id: thread_for_task,
+                    turn_id,
+                    state_handle,
+                    request: begun.prepared,
+                    endpoint,
+                    api_key: secret,
+                    cancel_rx: begun.cancel,
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    /// Validates and persists the start of a turn and marks it active, returning
+    /// what `prepare` reads from the updated session.
+    fn begin_turn<T>(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: Vec<Block>,
+        state_handle: &ThreadStateHandle,
+        control: Option<mpsc::Sender<TurnControl>>,
+        prepare: impl FnOnce(&Session) -> T,
+    ) -> Result<BegunTurn<T>, RuntimeError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         let command = Command::StartTurn {
@@ -1521,9 +1750,8 @@ impl RuntimeHandle {
             turn_id: turn_id.clone(),
             input: input.clone(),
         };
-        let _holds_off_shutdown = self.admit()?;
-        let request = {
-            let mut state = lock(&state_handle);
+        let prepared = {
+            let mut state = lock(state_handle);
             if state.deleted {
                 return Err(RuntimeError::ThreadNotFound(thread_id.to_string()));
             }
@@ -1562,42 +1790,63 @@ impl RuntimeHandle {
                 initial.into_iter().map(Outgoing::Raw).collect(),
                 false,
             )?;
-            let request = ChatModelRequest::from_turns(
-                turn_id.clone(),
-                state.session.model.model_id.clone(),
-                &state.session.turns,
-                Some(agent.instructions.clone()),
-            );
+            let prepared = prepare(&state.session);
             state.active_turn = Some(ActiveTurn {
                 turn_id: turn_id.clone(),
                 cancel: cancel_tx,
                 done: done_rx.clone(),
+                control,
             });
-            request
+            prepared
         };
         {
             let mut tasks = lock(&self.inner.tasks);
             tasks.retain(|receiver| !*receiver.borrow());
             tasks.push(done_rx);
         }
-        let handle = self.clone();
-        let thread_for_task = thread_id.clone();
-        let turn_for_task = turn_id;
-        tokio::spawn(async move {
-            let _done = DoneSignal { tx: Some(done_tx) };
-            handle
-                .run_turn(TurnJob {
-                    thread_id: thread_for_task,
-                    turn_id: turn_for_task,
-                    state_handle,
-                    request,
-                    endpoint,
-                    api_key: secret,
-                    cancel_rx,
-                })
-                .await;
-        });
-        Ok(())
+        Ok(BegunTurn {
+            prepared,
+            cancel: cancel_rx,
+            done: DoneSignal { tx: Some(done_tx) },
+        })
+    }
+
+    /// Sends a request to a running harness turn and waits for its answer.
+    async fn request_turn(
+        &self,
+        control: mpsc::Sender<TurnControl>,
+        request: impl FnOnce(oneshot::Sender<Result<(), String>>) -> TurnControl,
+    ) -> Result<(), RuntimeError> {
+        let finished =
+            || RuntimeError::OpenCode("the turn finished before handling the request".to_owned());
+        let (reply, answer) = oneshot::channel();
+        control.send(request(reply)).await.map_err(|_| finished())?;
+        match answer.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(RuntimeError::OpenCode(self.inner.redactor.redact(&message))),
+            Err(_) => Err(finished()),
+        }
+    }
+
+    fn opencode_error(&self, error: &OpenCodeError) -> RuntimeError {
+        RuntimeError::OpenCode(self.inner.redactor.redact(&error.to_string()))
+    }
+
+    /// Reads a provider's stored secret, if it has one, and registers it for
+    /// redaction.
+    fn stored_secret(
+        &self,
+        provider: &StoredProvider,
+    ) -> Result<Option<SecretValue>, RuntimeError> {
+        if !provider.has_credential {
+            return Ok(None);
+        }
+        let key = SecretKey::for_provider(&provider.instance.id).map_err(RuntimeError::secret)?;
+        let secret = self.inner.secrets.get(&key).map_err(RuntimeError::secret)?;
+        if let Some(value) = &secret {
+            self.register_secret_value(value);
+        }
+        Ok(secret)
     }
 
     /// Interrupts the active turn on a thread, signalling cancellation and
@@ -1665,6 +1914,7 @@ impl RuntimeHandle {
                 continue;
             }
         }
+        self.inner.opencode.shutdown().await;
         let mut map = lock(&self.inner.threads);
         for state_handle in map.values() {
             lock(state_handle).clear_subscribers();
@@ -1927,6 +2177,7 @@ impl RuntimeHandle {
         };
         Ok(match provider.map(|stored| stored.instance.kind) {
             Some(ProviderKind::CodexAppServer) => Capabilities::harness_default(),
+            Some(ProviderKind::OpenCode) => Capabilities::opencode_default(),
             Some(ProviderKind::OpenAiCompatible) | None => Capabilities::chat_model_default(),
         })
     }
@@ -1997,7 +2248,7 @@ impl RuntimeHandle {
             model_handle.abort();
             let _ = model_handle.await;
             self.clear_active_turn_if_matches(&state_handle, &turn_id);
-            let _ = processor.finish_failed(error.to_string());
+            let _ = processor.finish_failed("model_error", error.to_string());
             return;
         }
         if cancelled && !terminal {
@@ -2021,13 +2272,20 @@ impl RuntimeHandle {
             Ok(()) => "chat model ended stream without a terminal event".to_owned(),
             Err(message) => message,
         };
-        if processor.finish_failed(message).is_err() {
+        if processor.finish_failed("model_error", message).is_err() {
             self.clear_active_turn_if_matches(&state_handle, &turn_id);
         }
     }
 }
 
 impl ThreadState {
+    fn control_for(&self, turn_id: &TurnId) -> Option<mpsc::Sender<TurnControl>> {
+        self.active_turn
+            .as_ref()
+            .filter(|active| &active.turn_id == turn_id)
+            .and_then(|active| active.control.clone())
+    }
+
     fn clear_subscribers(&mut self) {
         self.subscribers.clear();
     }
@@ -2088,7 +2346,7 @@ fn masked_suffix(masked: &MaskedSecret) -> Option<String> {
     }
 }
 
-fn is_loopback_endpoint(endpoint: &str) -> bool {
+pub(crate) fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Some((scheme, rest)) = endpoint.split_once("://") else {
         return false;
     };
@@ -2122,6 +2380,21 @@ fn redact_block(redactor: &SecretRedactor, block: &Block) -> Block {
     match block {
         Block::Text { text } => Block::Text {
             text: redactor.redact(text),
+        },
+        Block::Attachment {
+            name,
+            mime_type,
+            uri,
+            size_bytes,
+        } => Block::Attachment {
+            name: redactor.redact(name),
+            mime_type: redactor.redact(mime_type),
+            uri: if uri.starts_with("data:") {
+                uri.clone()
+            } else {
+                redactor.redact(uri)
+            },
+            size_bytes: *size_bytes,
         },
         Block::Thinking { text, redacted } => {
             let clean = redactor.redact(text);
@@ -2173,6 +2446,28 @@ fn redact_block(redactor: &SecretRedactor, block: &Block) -> Block {
             arguments_json: redactor.redact(arguments_json),
             sandbox_owner: *sandbox_owner,
             state: *state,
+        },
+        Block::QuestionPrompt {
+            question_id,
+            title,
+            fields,
+            answer_json,
+            state,
+        } => Block::QuestionPrompt {
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            title: redactor.redact(title),
+            fields: redact_question_fields(redactor, fields),
+            answer_json: answer_json.as_ref().map(|json| redactor.redact(json)),
+            state: *state,
+        },
+        Block::Notice {
+            kind,
+            message,
+            metadata_json,
+        } => Block::Notice {
+            kind: redactor.redact(kind),
+            message: redactor.redact(message),
+            metadata_json: metadata_json.as_ref().map(|json| redactor.redact(json)),
         },
         Block::RedactedOutput {
             summary,
@@ -2234,6 +2529,9 @@ fn redact_core_error(redactor: &SecretRedactor, error: &CoreError) -> CoreError 
         },
         CoreError::ApprovalNotFound { tool_call_id } => CoreError::ApprovalNotFound {
             tool_call_id: ToolCallId::new(redactor.redact(tool_call_id.as_str())),
+        },
+        CoreError::QuestionNotFound { question_id } => CoreError::QuestionNotFound {
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
         },
         CoreError::InvalidInput { reason } => CoreError::InvalidInput {
             reason: truncate_utf8(&redactor.redact(reason), MAX_ERROR_DETAIL_BYTES),
@@ -2388,6 +2686,32 @@ fn redact_event_payload(redactor: &SecretRedactor, payload: &EventPayload) -> Ev
             tool_call_id: ToolCallId::new(redactor.redact(tool_call_id.as_str())),
             decision: *decision,
         },
+        EventPayload::QuestionRequested {
+            turn_id,
+            item_id,
+            question_id,
+            title,
+            fields,
+        } => EventPayload::QuestionRequested {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            title: redactor.redact(title),
+            fields: redact_question_fields(redactor, fields),
+        },
+        EventPayload::QuestionResolved {
+            turn_id,
+            item_id,
+            question_id,
+            state,
+            answer_json,
+        } => EventPayload::QuestionResolved {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            question_id: QuestionId::new(redactor.redact(question_id.as_str())),
+            state: *state,
+            answer_json: answer_json.as_ref().map(|json| redactor.redact(json)),
+        },
         EventPayload::UsageUpdated {
             turn_id,
             usage,
@@ -2402,6 +2726,69 @@ fn redact_event_payload(redactor: &SecretRedactor, payload: &EventPayload) -> Ev
             error: redact_core_error(redactor, error),
         },
     }
+}
+
+fn redact_question_fields(
+    redactor: &SecretRedactor,
+    fields: &[QuestionField],
+) -> Vec<QuestionField> {
+    fields
+        .iter()
+        .map(|field| QuestionField {
+            key: redactor.redact(&field.key),
+            title: field.title.as_ref().map(|value| redactor.redact(value)),
+            description: field
+                .description
+                .as_ref()
+                .map(|value| redactor.redact(value)),
+            kind: field.kind,
+            required: field.required,
+            options: field
+                .options
+                .iter()
+                .map(|option| QuestionOption {
+                    value: redactor.redact(&option.value),
+                    label: redactor.redact(&option.label),
+                    description: option
+                        .description
+                        .as_ref()
+                        .map(|value| redactor.redact(value)),
+                })
+                .collect(),
+            allow_custom: field.allow_custom,
+            placeholder: field
+                .placeholder
+                .as_ref()
+                .map(|value| redactor.redact(value)),
+            default_value: field.default_value.clone(),
+        })
+        .collect()
+}
+
+fn collect_opencode_cleanup_bindings(
+    store: &Store,
+    thread_id: &ThreadId,
+    out: &mut Vec<(Option<String>, String)>,
+) -> Result<(), RuntimeError> {
+    let bindings = store
+        .list_native_sessions_for_thread(thread_id)
+        .map_err(RuntimeError::store)?;
+    for (provider_id, native) in bindings {
+        if let Some(provider) = store
+            .get_provider(&provider_id)
+            .map_err(RuntimeError::store)?
+            && provider.instance.kind == ProviderKind::OpenCode
+        {
+            out.push((
+                provider
+                    .instance
+                    .endpoint
+                    .filter(|endpoint| !endpoint.is_empty()),
+                native.session_id,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

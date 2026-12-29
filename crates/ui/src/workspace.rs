@@ -344,7 +344,10 @@ impl WorkspaceView {
                     " · Slice 4"
                 } else if missing_key {
                     " · Key required"
-                } else if provider.instance.kind == ProviderKind::CodexAppServer {
+                } else if matches!(
+                    provider.instance.kind,
+                    ProviderKind::CodexAppServer | ProviderKind::OpenCode
+                ) {
                     " · Harness"
                 } else if is_local {
                     " · Local"
@@ -1092,6 +1095,9 @@ impl WorkspaceView {
                 SessionStatus::AwaitingApproval => {
                     Some(Tag::warning().outline().small().child("Approval"))
                 }
+                SessionStatus::AwaitingQuestion => {
+                    Some(Tag::warning().outline().small().child("Question"))
+                }
                 SessionStatus::Running => Some(Tag::info().outline().small().child("Live")),
                 SessionStatus::Idle | SessionStatus::Closed => None,
             };
@@ -1103,14 +1109,16 @@ impl WorkspaceView {
                     this.open_thread(thread_id.clone(), window, cx);
                 }));
             if let Some(tag) = status_tag {
-                let is_warning = thread.status == SessionStatus::AwaitingApproval;
+                let status = thread.status;
                 let _ = tag;
-                item = item.suffix(move |_, _| {
-                    if is_warning {
+                item = item.suffix(move |_, _| match status {
+                    SessionStatus::AwaitingApproval => {
                         Tag::warning().outline().small().child("Approval")
-                    } else {
-                        Tag::info().outline().small().child("Live")
                     }
+                    SessionStatus::AwaitingQuestion => {
+                        Tag::warning().outline().small().child("Question")
+                    }
+                    _ => Tag::info().outline().small().child("Live"),
                 });
             }
             thread_menu = thread_menu.child(item);
@@ -1733,6 +1741,7 @@ impl WorkspaceView {
                         SessionStatus::Idle => "Idle".to_owned(),
                         SessionStatus::Running => "Streaming…".to_owned(),
                         SessionStatus::AwaitingApproval => "Awaiting approval".to_owned(),
+                        SessionStatus::AwaitingQuestion => "Awaiting question".to_owned(),
                         SessionStatus::Closed => "Closed".to_owned(),
                     }
                 };
@@ -1907,6 +1916,9 @@ fn default_models_for_provider(
     match provider.instance.kind {
         ProviderKind::CodexAppServer => {
             models.push("o4-mini".to_owned());
+        }
+        ProviderKind::OpenCode => {
+            models.push("opencode/big-pickle".to_owned());
         }
         ProviderKind::OpenAiCompatible => {
             if provider

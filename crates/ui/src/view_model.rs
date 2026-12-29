@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use core::protocol::{
     ApprovalPromptState, Block, Capabilities, CoreError, Cursor, Event, ItemId, ItemKind,
-    ItemStatus, SandboxOwner, Session, SessionStatus, Snapshot, StopReasonKind, ToolCallId, Turn,
-    TurnId, TurnStatus, Usage,
+    ItemStatus, QuestionPromptState, SandboxOwner, Session, SessionStatus, Snapshot,
+    StopReasonKind, ToolCallId, Turn, TurnId, TurnStatus, Usage,
 };
 use serde_json::Value;
 
@@ -613,6 +613,14 @@ impl TranscriptViewModel {
                 placeholder: "Answer the approval above to continue".to_owned(),
                 capability_note: None,
             },
+            SessionStatus::AwaitingQuestion => ComposerPolicy {
+                can_send: false,
+                can_stop: caps.supports_interrupt,
+                can_steer: false,
+                locked_by_approval: true,
+                placeholder: "Answer the question above to continue".to_owned(),
+                capability_note: None,
+            },
         }
     }
 
@@ -657,6 +665,39 @@ impl TranscriptViewModel {
                                 summary: format!("{tool_name} {target} ({tool_call_id})"),
                                 status: approval_state_label(*state).to_owned(),
                                 sandbox_owner: Some(*sandbox_owner),
+                            });
+                        }
+                        Block::QuestionPrompt {
+                            title,
+                            answer_json,
+                            state,
+                            ..
+                        } => {
+                            entries.push(AuditEntry {
+                                id: format!("audit:{}:{}:{block_ix}", turn.id, item.id),
+                                turn_id: turn.id.clone(),
+                                category: "Question".to_owned(),
+                                summary: answer_json.as_deref().map_or_else(
+                                    || title.clone(),
+                                    |answer| format!("{title}: {answer}"),
+                                ),
+                                status: match state {
+                                    QuestionPromptState::Pending => "Pending",
+                                    QuestionPromptState::Answered => "Answered",
+                                    QuestionPromptState::Cancelled => "Cancelled",
+                                }
+                                .to_owned(),
+                                sandbox_owner: None,
+                            });
+                        }
+                        Block::Notice { kind, message, .. } => {
+                            entries.push(AuditEntry {
+                                id: format!("audit:{}:{}:{block_ix}", turn.id, item.id),
+                                turn_id: turn.id.clone(),
+                                category: "Notice".to_owned(),
+                                summary: format!("{kind}: {message}"),
+                                status: "Recorded".to_owned(),
+                                sandbox_owner: None,
                             });
                         }
                         Block::Error { code, message, .. } => {
@@ -897,6 +938,84 @@ fn project_turn(turn: &Turn, out: &mut Vec<TranscriptRow>) {
                         },
                     });
                 }
+                Block::Attachment {
+                    name,
+                    mime_type,
+                    size_bytes,
+                    ..
+                } => {
+                    out.push(TranscriptRow {
+                        id: row_id,
+                        turn_id: turn.id.clone(),
+                        item_id: Some(item.id.clone()),
+                        kind: TranscriptRowKind::TurnNotice {
+                            label: format!("Attachment: {name} ({mime_type}, {size_bytes} bytes)"),
+                            tone: NoticeTone::Neutral,
+                            usage: None,
+                        },
+                    });
+                }
+                Block::QuestionPrompt {
+                    title,
+                    fields,
+                    answer_json,
+                    state,
+                    ..
+                } => {
+                    let (label, tone) = match state {
+                        QuestionPromptState::Pending => {
+                            let summary = fields
+                                .first()
+                                .and_then(|field| {
+                                    field.description.as_deref().or(field.title.as_deref())
+                                })
+                                .unwrap_or("awaiting response");
+                            (
+                                format!("Question ({title}): {summary}"),
+                                NoticeTone::Warning,
+                            )
+                        }
+                        QuestionPromptState::Answered => {
+                            let detail = answer_json.as_deref().unwrap_or("answered");
+                            (
+                                format!("Question answered ({title}): {detail}"),
+                                NoticeTone::Neutral,
+                            )
+                        }
+                        QuestionPromptState::Cancelled => {
+                            (format!("Question cancelled ({title})"), NoticeTone::Warning)
+                        }
+                    };
+                    out.push(TranscriptRow {
+                        id: row_id,
+                        turn_id: turn.id.clone(),
+                        item_id: Some(item.id.clone()),
+                        kind: TranscriptRowKind::TurnNotice {
+                            label,
+                            tone,
+                            usage: None,
+                        },
+                    });
+                }
+                Block::Notice { kind, message, .. } => {
+                    let tone = if kind.contains("failed") || kind.contains("error") {
+                        NoticeTone::Danger
+                    } else if kind.contains("retry") || kind.contains("skipped") {
+                        NoticeTone::Warning
+                    } else {
+                        NoticeTone::Neutral
+                    };
+                    out.push(TranscriptRow {
+                        id: row_id,
+                        turn_id: turn.id.clone(),
+                        item_id: Some(item.id.clone()),
+                        kind: TranscriptRowKind::TurnNotice {
+                            label: message.clone(),
+                            tone,
+                            usage: None,
+                        },
+                    });
+                }
                 Block::Error {
                     code,
                     message,
@@ -968,7 +1087,7 @@ fn project_turn(turn: &Turn, out: &mut Vec<TranscriptRow>) {
                 });
             }
         }
-        TurnStatus::Running | TurnStatus::AwaitingApproval => {}
+        TurnStatus::Running | TurnStatus::AwaitingApproval | TurnStatus::AwaitingQuestion => {}
     }
 }
 

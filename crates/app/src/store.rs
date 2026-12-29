@@ -22,7 +22,29 @@ use core::protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
+
+const MIGRATIONS: [(i64, &str); 3] = [(1, SCHEMA_V1_SQL), (2, SCHEMA_V2_SQL), (3, SCHEMA_V3_SQL)];
+
+const SCHEMA_V3_SQL: &str = "
+ALTER TABLE native_sessions ADD COLUMN parent_session_id TEXT;
+ALTER TABLE native_sessions ADD COLUMN last_message_id TEXT;
+ALTER TABLE native_sessions ADD COLUMN mcp_servers_json TEXT;
+ALTER TABLE native_sessions ADD COLUMN server_version TEXT;
+";
+
+const SCHEMA_V2_SQL: &str = "
+CREATE TABLE native_sessions (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    provider_id TEXT NOT NULL REFERENCES provider_instances(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    workspace_root TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, provider_id)
+) STRICT;
+
+CREATE INDEX idx_native_sessions_provider_id ON native_sessions(provider_id);
+";
 
 const SCHEMA_V1_SQL: &str = "
 CREATE TABLE provider_instances (
@@ -383,6 +405,38 @@ pub struct ThreadRecord {
     pub created_at_ms: i64,
     /// Last update timestamp in milliseconds since the Unix epoch.
     pub updated_at_ms: i64,
+}
+
+/// A harness-owned session bound to one thread and provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSession {
+    /// Session identifier assigned by the harness.
+    pub session_id: String,
+    /// Workspace root the session was created for.
+    pub workspace_root: String,
+    /// Prior native session identifier when this session replaced a forked one.
+    pub parent_session_id: Option<String>,
+    /// Latest known native message identifier for fork/revert/resume.
+    pub last_message_id: Option<String>,
+    /// Non-secret MCP server names registered on the session.
+    pub mcp_servers: Vec<String>,
+    /// Verified server version string (for example `2.6.7`).
+    pub server_version: Option<String>,
+}
+
+impl NativeSession {
+    /// Creates a minimal native session binding with empty optional metadata.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, workspace_root: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            workspace_root: workspace_root.into(),
+            parent_session_id: None,
+            last_message_id: None,
+            mcp_servers: Vec::new(),
+            server_version: None,
+        }
+    }
 }
 
 /// Counts returned by a batched event append transaction.
@@ -755,6 +809,204 @@ impl Store {
         Ok(deleted > 0)
     }
 
+    /// Returns the native harness session bound to a thread on a provider.
+    pub fn native_session(
+        &self,
+        thread_id: &ThreadId,
+        provider_id: &ProviderInstanceId,
+    ) -> Result<Option<NativeSession>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT session_id, workspace_root, parent_session_id, last_message_id,
+                        mcp_servers_json, server_version
+                 FROM native_sessions
+                 WHERE thread_id = ?1 AND provider_id = ?2",
+                params![thread_id.as_str(), provider_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((
+                session_id,
+                workspace_root,
+                parent_session_id,
+                last_message_id,
+                mcp_servers_json,
+                server_version,
+            )) => {
+                let mcp_servers = match mcp_servers_json {
+                    Some(raw) if !raw.is_empty() => serde_json::from_str(&raw)?,
+                    _ => Vec::new(),
+                };
+                Ok(Some(NativeSession {
+                    session_id,
+                    workspace_root,
+                    parent_session_id,
+                    last_message_id,
+                    mcp_servers,
+                    server_version,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists every native session binding attached to a thread.
+    pub fn list_native_sessions_for_thread(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<(ProviderInstanceId, NativeSession)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider_id, session_id, workspace_root, parent_session_id,
+                    last_message_id, mcp_servers_json, server_version
+             FROM native_sessions
+             WHERE thread_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut bindings = Vec::new();
+        for row in rows {
+            let (
+                provider_id,
+                session_id,
+                workspace_root,
+                parent_session_id,
+                last_message_id,
+                mcp_servers_json,
+                server_version,
+            ) = row?;
+            let mcp_servers = match mcp_servers_json {
+                Some(raw) if !raw.is_empty() => serde_json::from_str(&raw)?,
+                _ => Vec::new(),
+            };
+            bindings.push((
+                ProviderInstanceId::new(provider_id),
+                NativeSession {
+                    session_id,
+                    workspace_root,
+                    parent_session_id,
+                    last_message_id,
+                    mcp_servers,
+                    server_version,
+                },
+            ));
+        }
+        Ok(bindings)
+    }
+
+    /// Lists every native session binding attached to a provider.
+    pub fn list_native_sessions_for_provider(
+        &self,
+        provider_id: &ProviderInstanceId,
+    ) -> Result<Vec<(ThreadId, NativeSession)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, session_id, workspace_root, parent_session_id,
+                    last_message_id, mcp_servers_json, server_version
+             FROM native_sessions
+             WHERE provider_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![provider_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut bindings = Vec::new();
+        for row in rows {
+            let (
+                thread_id,
+                session_id,
+                workspace_root,
+                parent_session_id,
+                last_message_id,
+                mcp_servers_json,
+                server_version,
+            ) = row?;
+            let mcp_servers = match mcp_servers_json {
+                Some(raw) if !raw.is_empty() => serde_json::from_str(&raw)?,
+                _ => Vec::new(),
+            };
+            bindings.push((
+                ThreadId::new(thread_id),
+                NativeSession {
+                    session_id,
+                    workspace_root,
+                    parent_session_id,
+                    last_message_id,
+                    mcp_servers,
+                    server_version,
+                },
+            ));
+        }
+        Ok(bindings)
+    }
+
+    /// Binds a native harness session to a thread on a provider, replacing any
+    /// previous binding. Deleting the thread or provider removes it.
+    pub fn set_native_session(
+        &mut self,
+        thread_id: &ThreadId,
+        provider_id: &ProviderInstanceId,
+        session: &NativeSession,
+    ) -> Result<(), StoreError> {
+        let mcp_servers_json = if session.mcp_servers.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&session.mcp_servers)?)
+        };
+        self.conn.execute(
+            "INSERT INTO native_sessions (
+                thread_id, provider_id, session_id, workspace_root,
+                parent_session_id, last_message_id, mcp_servers_json, server_version,
+                updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(thread_id, provider_id) DO UPDATE SET
+                 session_id = excluded.session_id,
+                 workspace_root = excluded.workspace_root,
+                 parent_session_id = excluded.parent_session_id,
+                 last_message_id = excluded.last_message_id,
+                 mcp_servers_json = excluded.mcp_servers_json,
+                 server_version = excluded.server_version,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                thread_id.as_str(),
+                provider_id.as_str(),
+                session.session_id,
+                session.workspace_root,
+                session.parent_session_id,
+                session.last_message_id,
+                mcp_servers_json,
+                session.server_version,
+                now_ms()?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Persists a batch of events and an optional snapshot in one transaction.
     ///
     /// New events must carry strictly contiguous sequence numbers beginning at
@@ -1039,6 +1291,7 @@ impl Store {
         let provider = load_provider(&self.conn, provider_id)?;
         Ok(match provider.map(|stored| stored.instance.kind) {
             Some(ProviderKind::CodexAppServer) => Capabilities::harness_default(),
+            Some(ProviderKind::OpenCode) => Capabilities::opencode_default(),
             Some(ProviderKind::OpenAiCompatible) | None => Capabilities::chat_model_default(),
         })
     }
@@ -1107,11 +1360,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
-    if version < 1 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA_V1_SQL)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
+    for (target, sql) in MIGRATIONS {
+        if version < target {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", target)?;
+            tx.commit()?;
+        }
     }
     Ok(())
 }
@@ -1252,6 +1507,7 @@ fn provider_kind_to_db(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::OpenAiCompatible => "open_ai_compatible",
         ProviderKind::CodexAppServer => "codex_app_server",
+        ProviderKind::OpenCode => "open_code",
     }
 }
 
@@ -1259,6 +1515,7 @@ fn provider_kind_from_db(raw: &str) -> Result<ProviderKind, StoreError> {
     match raw {
         "open_ai_compatible" => Ok(ProviderKind::OpenAiCompatible),
         "codex_app_server" => Ok(ProviderKind::CodexAppServer),
+        "open_code" => Ok(ProviderKind::OpenCode),
         other => Err(StoreError::CorruptData(format!(
             "unknown provider kind: {other}"
         ))),
@@ -1270,6 +1527,7 @@ fn session_status_to_db(status: SessionStatus) -> &'static str {
         SessionStatus::Idle => "idle",
         SessionStatus::Running => "running",
         SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::AwaitingQuestion => "awaiting_question",
         SessionStatus::Closed => "closed",
     }
 }
@@ -1279,6 +1537,7 @@ fn session_status_from_db(raw: &str) -> Result<SessionStatus, StoreError> {
         "idle" => Ok(SessionStatus::Idle),
         "running" => Ok(SessionStatus::Running),
         "awaiting_approval" => Ok(SessionStatus::AwaitingApproval),
+        "awaiting_question" => Ok(SessionStatus::AwaitingQuestion),
         "closed" => Ok(SessionStatus::Closed),
         other => Err(StoreError::CorruptData(format!(
             "unknown session status: {other}"
@@ -1290,6 +1549,7 @@ fn turn_status_to_db(status: TurnStatus) -> &'static str {
     match status {
         TurnStatus::Running => "running",
         TurnStatus::AwaitingApproval => "awaiting_approval",
+        TurnStatus::AwaitingQuestion => "awaiting_question",
         TurnStatus::Completed => "completed",
         TurnStatus::Interrupted => "interrupted",
         TurnStatus::Failed => "failed",
@@ -1304,6 +1564,8 @@ fn item_kind_to_db(kind: ItemKind) -> &'static str {
         ItemKind::ToolCall => "tool_call",
         ItemKind::ToolResult => "tool_result",
         ItemKind::ApprovalPrompt => "approval_prompt",
+        ItemKind::QuestionPrompt => "question_prompt",
+        ItemKind::Notice => "notice",
         ItemKind::Error => "error",
     }
 }

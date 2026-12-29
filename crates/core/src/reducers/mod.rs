@@ -1,6 +1,7 @@
 //! Pure wire-protocol reducers that turn provider frames into canonical events.
 
 pub mod openai_sse;
+pub mod opencode;
 
 use crate::protocol::{EventId, EventPayload};
 use serde::{Deserialize, Serialize};

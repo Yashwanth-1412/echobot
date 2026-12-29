@@ -535,7 +535,11 @@ pub fn convert_turns_to_messages(turns: &[Turn]) -> Vec<ChatMessage> {
                         }
                     }
                 }
-                ItemKind::Thinking | ItemKind::ApprovalPrompt | ItemKind::Error => {}
+                ItemKind::Thinking
+                | ItemKind::ApprovalPrompt
+                | ItemKind::QuestionPrompt
+                | ItemKind::Notice
+                | ItemKind::Error => {}
             }
         }
         flush_assistant(&mut messages, &mut assistant_text, &mut assistant_calls);
